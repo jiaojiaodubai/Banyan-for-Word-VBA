@@ -54,11 +54,11 @@ try {
     $form = $component.Designer
     $component.Properties.Item("Caption").Value = "Banyan Preferences"
     $component.Properties.Item("Width").Value = 430
-    $component.Properties.Item("Height").Value = 330
+    $component.Properties.Item("Height").Value = 356
     $component.Properties.Item("StartUpPosition").Value = 1
 
     $fraGlobal = $form.Controls.Add("Forms.Frame.1", "fraGlobal", $true)
-    Set-Common $fraGlobal 12 12 390 66
+    Set-Common $fraGlobal 12 12 390 92
     $fraGlobal.Caption = "Global"
 
     $chkSyncItems = $fraGlobal.Controls.Add("Forms.CheckBox.1", "chkSyncItems", $true)
@@ -69,8 +69,16 @@ try {
     Set-Common $chkRefreshAll 12 40 350 18
     $chkRefreshAll.Caption = "Refresh all chapters"
 
+    $lblNoteType = $fraGlobal.Controls.Add("Forms.Label.1", "lblNoteType", $true)
+    Set-Common $lblNoteType 12 66 115 18
+    $lblNoteType.Caption = "Note type"
+
+    $cboNoteType = $fraGlobal.Controls.Add("Forms.ComboBox.1", "cboNoteType", $true)
+    Set-Common $cboNoteType 130 62 180 20
+    $cboNoteType.Style = 2
+
     $fraChapter = $form.Controls.Add("Forms.Frame.1", "fraChapter", $true)
-    Set-Common $fraChapter 12 88 390 150
+    Set-Common $fraChapter 12 114 390 150
     $fraChapter.Caption = "Section"
 
     $lblStyle = $fraChapter.Controls.Add("Forms.Label.1", "lblStyle", $true)
@@ -108,15 +116,15 @@ try {
     $cmdClearBibEntry.Caption = "Clear"
 
     $lblStatus = $form.Controls.Add("Forms.Label.1", "lblStatus", $true)
-    Set-Common $lblStatus 12 254 245 18
+    Set-Common $lblStatus 12 280 245 18
     $lblStatus.Caption = ""
 
     $cmdOK = $form.Controls.Add("Forms.CommandButton.1", "cmdOK", $true)
-    Set-Common $cmdOK 262 250 65 24
+    Set-Common $cmdOK 262 276 65 24
     $cmdOK.Caption = "OK"
 
     $cmdCancel = $form.Controls.Add("Forms.CommandButton.1", "cmdCancel", $true)
-    Set-Common $cmdCancel 337 250 65 24
+    Set-Common $cmdCancel 337 276 65 24
     $cmdCancel.Caption = "Cancel"
 
     Remove-Item -LiteralPath $frmPath -ErrorAction SilentlyContinue

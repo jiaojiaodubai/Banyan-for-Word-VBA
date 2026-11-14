@@ -31,15 +31,22 @@ Public Sub RefreshAction()
 
     ProgressOpen RText("progressReason", "Refreshing Banyan fields...")
 
+    Dim globalEndnoteMode As Boolean
+    globalEndnoteMode = FieldIsEndnoteGlobalMode()
+
     Dim pref As Object
-    Set pref = PreferenceEnsure()
+    If globalEndnoteMode Then
+        Set pref = PreferenceGetDocument()
+    Else
+        Set pref = PreferenceEnsure()
+    End If
     If pref Is Nothing Then GoTo CleanUp
 
-    If DictKeyBool(pref, "refreshAll") Then
+    If globalEndnoteMode Or DictKeyBool(pref, "refreshAll") Then
         RefreshAll DictKeyBool(pref, "syncItems")
     Else
         Dim targetRange As Range
-        Set targetRange = GetUpdateRange()
+        Set targetRange = GetUpdateRangeForSelection()
         If targetRange Is Nothing Then GoTo CleanUp
         RefreshInRange targetRange, DictKeyBool(pref, "syncItems")
     End If
@@ -83,8 +90,17 @@ Public Function RefreshInRange(ByVal targetRange As Range, _
     FieldBeginBatchUpdate
     batchStarted = True
 
+    Dim globalEndnoteMode As Boolean
+    globalEndnoteMode = FieldIsEndnoteGlobalMode()
+
     Dim pref As Object
-    Set pref = PreferenceEnsure()
+    If globalEndnoteMode Then
+        ' The endnote-area bibliography is document-wide: chapter overrides do
+        ' not apply, so read the global document preference.
+        Set pref = PreferenceGetDocument()
+    Else
+        Set pref = PreferenceEnsure()
+    End If
     If pref Is Nothing Then
         RefreshLogWarn "No style found, stopping refresh."
         GoTo CleanUp
@@ -104,7 +120,13 @@ Public Function RefreshInRange(ByVal targetRange As Range, _
         Case "intext-citation"
             RefreshInRange = RefreshIntextRange(targetRange, pref, syncItems)
         Case "note-citation"
-            RefreshInRange = RefreshNoteRange(targetRange, pref, syncItems)
+            If globalEndnoteMode Then
+                RefreshInRange = RefreshEndnoteGlobal(pref, syncItems)
+            ElseIf FieldIsEndnoteSectionMode() Then
+                RefreshInRange = RefreshEndnoteSectionRange(targetRange, pref, syncItems)
+            Else
+                RefreshInRange = RefreshNoteRange(targetRange, pref, syncItems)
+            End If
     End Select
     GoTo CleanUp
 
@@ -128,8 +150,15 @@ Public Sub RefreshAll(Optional ByVal syncItemsOverride As Variant)
     FieldBeginBatchUpdate
     batchStarted = True
 
+    Dim globalEndnoteMode As Boolean
+    globalEndnoteMode = FieldIsEndnoteGlobalMode()
+
     Dim prefs As Object
-    Set prefs = PreferenceEnsure()
+    If globalEndnoteMode Then
+        Set prefs = PreferenceGetDocument()
+    Else
+        Set prefs = PreferenceEnsure()
+    End If
     If prefs Is Nothing Then
         RefreshLogWarn "No style found, stopping refresh all."
         GoTo CleanUp
@@ -145,6 +174,14 @@ Public Sub RefreshAll(Optional ByVal syncItemsOverride As Variant)
         syncItems = DictKeyBool(prefs, "syncItems")
     Else
         syncItems = CBool(syncItemsOverride)
+    End If
+
+    ' Endnotes collected at the document (or last section) end behave as one
+    ' global pool: one request, one bibliography block. Chapter-scoped refresh
+    ' would overwrite that single block with the last chapter's lines.
+    If globalEndnoteMode Then
+        RefreshEndnoteGlobal prefs, syncItems
+        GoTo CleanUp
     End If
 
     ' Start from document end, work backwards chapter by chapter
@@ -184,6 +221,12 @@ Public Sub RefreshAll(Optional ByVal syncItemsOverride As Variant)
         MoveCaretBeforeField prevField
     Loop
 
+    ' A style conversion can leave a bibliography inside a note story; that is
+    ' never valid outside the endnote global mode.
+    If DictKeyString(style, "citationType") = "intext-citation" Then
+        FieldDeleteBibliographyFieldsInNoteStories
+    End If
+
 CleanUp:
     RestoreRefreshSelection originalRange
     If batchStarted Then FieldEndBatchUpdate
@@ -205,23 +248,47 @@ Public Function RefreshForStyleChange(ByVal previousStyle As Object, ByVal nextS
 
     ProgressOpen RText("progressReason", "Refreshing Banyan fields...")
 
+    Dim endnoteInvolved As Boolean
+    endnoteInvolved = (FieldNoteKindInDocument() = FIELD_NOTE_KIND_ENDNOTE)
+    If DictKeyString(nextStyle, "citationType") = "note-citation" Then
+        If FieldNoteKindForNewNote() = FIELD_NOTE_KIND_ENDNOTE Then endnoteInvolved = True
+    End If
+
     Dim targetRange As Range
-    Set targetRange = GetUpdateRange()
-    If targetRange Is Nothing Then GoTo CleanUp
 
     If Not previousStyle Is Nothing Then
         If DictKeyString(previousStyle, "citationType") <> DictKeyString(nextStyle, "citationType") Then
-            If DictKeyString(nextStyle, "citationType") = "note-citation" Then
-                FieldMigrateIntextCitationsToNotes targetRange
+            If endnoteInvolved Then
+                ' Endnotes are a document-wide pool; a chapter-scoped migration
+                ' would leave the other chapters' fields in the old type.
+                If DictKeyString(nextStyle, "citationType") = "note-citation" Then
+                    FieldMigrateIntextCitationsToNotes ActiveDocument.Content, FieldNoteKindForNewNote()
+                Else
+                    FieldMigrateNoteCitationsToIntext ActiveDocument.Content
+                    FieldDeleteBibliographyFieldsInNoteStories
+                End If
             Else
-                FieldMigrateNoteCitationsToIntext targetRange
+                Set targetRange = GetUpdateRange()
+                If targetRange Is Nothing Then GoTo CleanUp
+                If DictKeyString(nextStyle, "citationType") = "note-citation" Then
+                    FieldMigrateIntextCitationsToNotes targetRange
+                Else
+                    FieldMigrateNoteCitationsToIntext targetRange
+                End If
             End If
         End If
     End If
 
-    Set targetRange = GetUpdateRange()
-    If targetRange Is Nothing Then GoTo CleanUp
-    RefreshForStyleChange = RefreshInRange(targetRange)
+    If endnoteInvolved Then
+        ' One document-wide pass keeps the endnote numbering and bibliography
+        ' scope consistent with the chosen note mode.
+        RefreshAll
+        RefreshForStyleChange = True
+    Else
+        Set targetRange = GetUpdateRange()
+        If targetRange Is Nothing Then GoTo CleanUp
+        RefreshForStyleChange = RefreshInRange(targetRange)
+    End If
 
 CleanUp:
     ProgressClose
@@ -337,7 +404,7 @@ Private Function RefreshIntextRange(ByVal targetRange As Range, _
             RefreshLogWarn "Could not read data of in-text citation " & CStr(fd("id")) & ", skipping."
         Else
             Dim context As Object
-            Set context = BuildCitationContext(sourceField, data, CStr(fd("id")))
+            Set context = FieldCitationContext(sourceField, data, CStr(fd("id")), "")
             contexts.Add context
         End If
     Next fd
@@ -383,22 +450,115 @@ Private Function RefreshIntextRange(ByVal targetRange As Range, _
     Next fd
 
     RefreshIntextRange = (didUpdateCitation Or RefreshBibliographyInRange(targetRange, respond, pref))
+    ' An in-text style cannot legally own a bibliography inside a note story.
+    FieldDeleteBibliographyFieldsInNoteStories
     Set responseIndex = Nothing
 End Function
 
 
 ' --- Note refresh ---
 
+' Footnote mode: one request per chapter, then the chapter bibliography.
 Private Function RefreshNoteRange(ByVal targetRange As Range, _
                                   ByVal pref As Object, _
                                   ByVal syncItems As Boolean) As Boolean
     Dim pairs As Collection
-    Set pairs = FieldCollectNoteCitationFootnotesInRange(targetRange)
+    Set pairs = FieldCollectNoteCitationsInRange(targetRange)
     If pairs.Count = 0 Then
         RefreshLogWarn "No note citations found; deleting existing bibliography and stopping refresh."
         RefreshNoteRange = DeleteExistingBibliography(targetRange)
+        FieldDeleteBibliographyFieldsInNoteStories
         Exit Function
     End If
+
+    Dim respond As Object
+    Dim didUpdateCitation As Boolean
+    didUpdateCitation = RefreshNoteCitationsWithRequest(pairs, pref, syncItems, respond)
+    If respond Is Nothing Then
+        RefreshLogWarn "Could not get response from /refresh, skipping this chapter."
+        RefreshNoteRange = False
+        Exit Function
+    End If
+
+    RefreshNoteRange = (didUpdateCitation Or RefreshBibliographyInRange(targetRange, respond, pref))
+    ' A bibliography inside a footnote is never valid (Word conversion cleanup).
+    FieldDeleteBibliographyFieldsInNoteStories
+End Function
+
+' Section-end endnote mode, chapter-scoped. The chapter request updates all note
+' citations in the range; every main-text bibliography block then gets its own
+' scope request so its lines match the Word section chosen by the strict
+' ChapterBreak rule.
+Private Function RefreshEndnoteSectionRange(ByVal targetRange As Range, _
+                                            ByVal pref As Object, _
+                                            ByVal syncItems As Boolean) As Boolean
+    Dim pairs As Collection
+    Set pairs = FieldCollectNoteCitationsInRange(targetRange)
+
+    Dim respond As Object
+    Dim didUpdateCitation As Boolean
+    If pairs.Count > 0 Then
+        didUpdateCitation = RefreshNoteCitationsWithRequest(pairs, pref, syncItems, respond)
+    End If
+
+    Dim bibliographyChanged As Boolean
+    bibliographyChanged = RefreshSectionBibliographyBlocks(targetRange, pref, syncItems)
+
+    ' Section-end mode has no legal note-story bibliography.
+    FieldDeleteBibliographyFieldsInNoteStories
+
+    RefreshEndnoteSectionRange = (didUpdateCitation Or bibliographyChanged)
+End Function
+
+' Document-wide endnote bibliography mode: one request for every note citation,
+' one endnote-story bibliography block. Main-text bibliography remnants are left
+' untouched until the user inserts the endnote-area block (requirement 7).
+Private Function RefreshEndnoteGlobal(ByVal pref As Object, _
+                                      ByVal syncItems As Boolean) As Boolean
+    Dim pairs As Collection
+    Set pairs = FieldCollectAllNoteCitations()
+
+    Dim respond As Object
+    Dim didUpdateCitation As Boolean
+    If pairs.Count > 0 Then
+        didUpdateCitation = RefreshNoteCitationsWithRequest(pairs, pref, syncItems, respond)
+    End If
+
+    Dim endnoteStory As Range
+    On Error Resume Next
+    Set endnoteStory = ActiveDocument.StoryRanges(wdEndnotesStory)
+    On Error GoTo 0
+
+    Dim bibliographyChanged As Boolean
+
+    If pairs.Count = 0 Then
+        ' Nothing cites anymore: the endnote-area block is stale.
+        If Not endnoteStory Is Nothing Then
+            bibliographyChanged = (FieldDeleteBibliographyFieldsInRange(endnoteStory) > 0)
+        End If
+    ElseIf respond Is Nothing Then
+        RefreshLogWarn "Could not get response from /refresh; leaving endnote bibliography untouched."
+    ElseIf Not endnoteStory Is Nothing Then
+        If FieldCollectBibliographyFieldsInRange(endnoteStory).Count > 0 Then
+            bibliographyChanged = RefreshBibliographyInRange(endnoteStory, respond, pref)
+        End If
+    End If
+
+    ' Footnote-area bibliographies are always invalid.
+    FieldDeleteBibliographyFieldsInNoteStories FIELD_NOTE_KIND_FOOTNOTE
+
+    RefreshEndnoteGlobal = (didUpdateCitation Or bibliographyChanged)
+End Function
+
+' Shared request + apply phase for note citations. Fills outRespond only when
+' the request succeeded; returns whether a field was actually updated.
+Private Function RefreshNoteCitationsWithRequest(ByVal pairs As Collection, _
+                                                 ByVal pref As Object, _
+                                                 ByVal syncItems As Boolean, _
+                                                 ByRef outRespond As Object) As Boolean
+    On Error GoTo ErrHandler
+
+    Set outRespond = Nothing
 
     Dim contexts As Collection
     Set contexts = New Collection
@@ -416,8 +576,8 @@ Private Function RefreshNoteRange(ByVal targetRange As Range, _
             RefreshLogWarn "Could not read data of note citation " & CStr(fd("id")) & ", skipping."
         Else
             Dim context As Object
-            Set context = BuildCitationContext(sourceField, data, CStr(fd("id")))
-            contexts.Add context
+            Set context = FieldCitationContext(sourceField, data, CStr(fd("id")), CStr(fd("kind")))
+            If Not context Is Nothing Then contexts.Add context
         End If
     Next fd
 
@@ -428,10 +588,8 @@ Private Function RefreshNoteRange(ByVal targetRange As Range, _
 
     Dim respond As Object
     Set respond = RequestRefresh(pref("style"), contexts, syncItems)
-    If respond Is Nothing Then
-        RefreshLogWarn "Could not get response from /refresh, skipping this chapter."
-        Exit Function
-    End If
+    If respond Is Nothing Then Exit Function
+    Set outRespond = respond
 
     Dim responseIndex As Object
     Set responseIndex = BuildCitationResponseIndex(respond("citations"))
@@ -441,10 +599,10 @@ Private Function RefreshNoteRange(ByVal targetRange As Range, _
     Dim pair As Collection
     Dim citationId As String
     Dim updatedData As Object
-    Dim targetNote As Footnote
+    Dim targetNote As Object
     Dim targetField As Field
     Dim nextJson As String
-    ' Rebuilding a footnote recreates live ranges: walk the list backwards.
+    ' Rebuilding a note recreates live ranges: walk the list backwards.
     For i = pairs.Count To 1 Step -1
         Set pair = pairs(i)
         citationId = CStr(pair("id"))
@@ -461,13 +619,183 @@ Private Function RefreshNoteRange(ByVal targetRange As Range, _
             If Len(nextJson) = 0 Then
                 RefreshLogWarn "Could not serialize updated data for citation with id " & citationId & ", skipping."
             ElseIf Not FieldTextEquals(CStr(pair("json")), nextJson) Then
-                If ApplyNoteCitationData(targetNote, targetField, updatedData, citationId, pair("data")) Then didUpdateCitation = True
+                If ApplyNoteCitationData(targetNote, targetField, updatedData, citationId, pair("data"), CStr(pair("kind"))) Then
+                    didUpdateCitation = True
+                End If
             End If
         End If
     Next i
 
-    RefreshNoteRange = (didUpdateCitation Or RefreshBibliographyInRange(targetRange, respond, pref))
     Set responseIndex = Nothing
+    RefreshNoteCitationsWithRequest = didUpdateCitation
+    Exit Function
+
+ErrHandler:
+    DiagnosticsReraiseIfDev "modRefresh.RefreshNoteCitationsWithRequest"
+    RefreshNoteCitationsWithRequest = False
+End Function
+
+
+' --- Section bibliography scope refresh -------------------------------------
+
+' Refresh every main-text bibliography block in targetRange with its own scope
+' lines. A block is a title line plus its entries; blocks are processed from the
+' end so earlier block positions stay stable while later ones are edited.
+Private Function RefreshSectionBibliographyBlocks(ByVal targetRange As Range, _
+                                                  ByVal pref As Object, _
+                                                  ByVal syncItems As Boolean) As Boolean
+    On Error GoTo ErrHandler
+
+    Dim blocks As Collection
+    Set blocks = CollectBibliographyBlocksInRange(targetRange)
+    If blocks.Count = 0 Then Exit Function
+
+    Dim changed As Boolean
+    Dim i As Long
+    For i = blocks.Count To 1 Step -1
+        Dim block As Collection
+        Set block = blocks(i)
+        If RefreshOneBibliographyBlock(block("range"), block("anchor"), pref, syncItems) Then changed = True
+    Next i
+
+    RefreshSectionBibliographyBlocks = changed
+    Exit Function
+
+ErrHandler:
+    DiagnosticsReraiseIfDev "modRefresh.RefreshSectionBibliographyBlocks"
+    RefreshSectionBibliographyBlocks = False
+End Function
+
+Private Function RefreshOneBibliographyBlock(ByVal blockRange As Range, _
+                                             ByVal anchor As Range, _
+                                             ByVal pref As Object, _
+                                             ByVal syncItems As Boolean) As Boolean
+    On Error GoTo ErrHandler
+
+    Dim scope As Collection
+    Set scope = FieldNoteBibliographyScope(anchor)
+    If scope Is Nothing Then Exit Function
+
+    Dim status As String
+    status = CStr(scope("status"))
+
+    If status = "noChapterBreak" Then
+        RefreshLogWarn "Bibliography block skipped: document has no Banyan ChapterBreak to delimit its scope."
+        Exit Function
+    End If
+    If status = "ambiguousSections" Then
+        RefreshLogWarn "Bibliography block skipped: " & CStr(scope("sectionCount")) & _
+                       " Word sections with note citations share one ChapterBreak range."
+        Exit Function
+    End If
+    If status = "noCitations" Then
+        ' The bounded chapter has no citations: the old block is stale.
+        RefreshOneBibliographyBlock = (FieldDeleteBibliographyFieldsInRange(blockRange) > 0)
+        Exit Function
+    End If
+
+    Dim contexts As Collection
+    Set contexts = New Collection
+    Dim pairs As Collection
+    Set pairs = scope("notePairs")
+    Dim pair As Variant
+    For Each pair In pairs
+        Dim data As Object
+        Set data = FieldReadData(pair("field"))
+        If Not data Is Nothing Then
+            Dim context As Object
+            Set context = FieldCitationContext(pair("field"), data, CStr(pair("id")), CStr(pair("kind")))
+            If Not context Is Nothing Then contexts.Add context
+        End If
+    Next pair
+
+    If contexts.Count = 0 Then
+        RefreshLogWarn "Bibliography block skipped: its scope has no readable citation data."
+        Exit Function
+    End If
+
+    Dim respond As Object
+    Set respond = RequestRefresh(pref("style"), contexts, syncItems)
+    If respond Is Nothing Then
+        RefreshLogWarn "Bibliography block skipped: /refresh failed."
+        Exit Function
+    End If
+
+    Dim lines As Collection
+    Set lines = respond("bibliography")
+    RefreshOneBibliographyBlock = RefreshBibliographyLinesInRange(blockRange, lines, pref)
+    Exit Function
+
+ErrHandler:
+    DiagnosticsReraiseIfDev "modRefresh.RefreshOneBibliographyBlock"
+    RefreshOneBibliographyBlock = False
+End Function
+
+' Group the bibliography fields in targetRange into blocks. Each title field
+' starts one block; a block runs to the next title (or the end of the range).
+' Without titles, the whole range is one block anchored at its first field.
+Private Function CollectBibliographyBlocksInRange(ByVal targetRange As Range) As Collection
+    Dim result As Collection
+    Set result = New Collection
+
+    Dim titleFields As Collection
+    Set titleFields = CollectBibliographyTitleFieldsInRange(targetRange)
+
+    If titleFields.Count = 0 Then
+        Dim fields As Collection
+        Set fields = FieldCollectBibliographyFieldsInRange(targetRange)
+        If fields.Count > 0 Then
+            Dim onlyBlock As Collection
+            Set onlyBlock = New Collection
+            onlyBlock.Add targetRange, "range"
+            onlyBlock.Add fields(1).Result, "anchor"
+            result.Add onlyBlock
+        End If
+        Set CollectBibliographyBlocksInRange = result
+        Exit Function
+    End If
+
+    Dim i As Long
+    For i = 1 To titleFields.Count
+        Dim titleField As Field
+        Set titleField = titleFields(i)
+
+        Dim blockStart As Long
+        blockStart = titleField.Result.Paragraphs(1).Range.Start
+
+        Dim blockEnd As Long
+        blockEnd = targetRange.End
+        If i < titleFields.Count Then
+            blockEnd = titleFields(i + 1).Result.Paragraphs(1).Range.Start
+        End If
+        If blockEnd < blockStart Then blockEnd = blockStart
+
+        Dim block As Collection
+        Set block = New Collection
+        block.Add ActiveDocument.Range(blockStart, blockEnd), "range"
+        block.Add titleField.Result.Duplicate, "anchor"
+        result.Add block
+    Next i
+
+    Set CollectBibliographyBlocksInRange = result
+End Function
+
+Private Function CollectBibliographyTitleFieldsInRange(ByVal targetRange As Range) As Collection
+    Dim result As Collection
+    Set result = New Collection
+
+    Dim fld As Field
+    For Each fld In targetRange.Fields
+        If fld.Type = wdFieldAddin Then
+            If FieldHasCodeKind(fld, FIELD_KIND_BIBLIOGRAPHY) Then
+                Dim data As Object
+                Set data = FieldReadData(fld)
+                If FieldIsBibliographyTitle(data) Then result.Add fld
+            End If
+        End If
+    Next fld
+
+    Set CollectBibliographyTitleFieldsInRange = result
 End Function
 
 
@@ -511,11 +839,12 @@ End Function
 ' a change replaces the field (and the footnote), otherwise only the data is
 ' written. currentData is the local data cached by the request phase and is used
 ' for the comparison only - the response object is what gets stored.
-Private Function ApplyNoteCitationData(ByVal targetNote As Footnote, _
+Private Function ApplyNoteCitationData(ByVal targetNote As Object, _
                                        ByVal targetField As Field, _
                                        ByVal updatedData As Object, _
                                        ByVal citationId As String, _
-                                       ByVal currentData As Object) As Boolean
+                                       ByVal currentData As Object, _
+                                       ByVal noteKind As String) As Boolean
     On Error GoTo ErrHandler
 
     Dim presentationChanged As Boolean
@@ -534,14 +863,14 @@ Private Function ApplyNoteCitationData(ByVal targetNote As Footnote, _
 
     If presentationChanged Then
         ' Content changes require a clean field replacement; reference changes
-        ' additionally require footnote recreation.
+        ' additionally require note recreation.
         Dim rebuilt As Collection
-        Set rebuilt = FieldRebuildNoteCitationAtRange(targetNote, targetField, updatedData)
+        Set rebuilt = FieldRebuildNoteCitationAtRange(targetNote, targetField, updatedData, noteKind)
         If rebuilt Is Nothing Then
             RefreshLogWarn "Failed to rebuild note citation with id " & citationId & ", skipping."
             Exit Function
         End If
-        ' Rebuilding creates the footnote at the current selection and Word/WPS leave the
+        ' Rebuilding creates the note at the current selection and Word/WPS leave the
         ' caret inside it; bring it back so the rest of the refresh keeps a main-text anchor.
         FieldRestoreCaretAfterNote rebuilt("note")
     ElseIf Not FieldWriteData(targetField, updatedData) Then
@@ -832,9 +1161,21 @@ Private Function CreateBibliographyFieldAtRange(ByVal targetRange As Range, _
         targetRange, FieldBibliographyCode(DictKeyString(data, "id")))
 End Function
 
+' Whole-field range (begin marker + code + result + end marker) inside the
+' field's OWN story. fld.Result.Document.Range would address the MAIN TEXT CP
+' space and corrupt endnote/footnote bibliography diffing.
 Private Function BibliographyWholeFieldRange(ByVal fld As Field) As Range
     On Error GoTo ErrHandler
-    Set BibliographyWholeFieldRange = fld.Result.Document.Range(fld.Code.Start - 1, fld.Result.End + 1)
+
+    Dim rng As Range
+    Set rng = fld.Code.Duplicate
+
+    Dim startPos As Long
+    startPos = fld.Code.Start - 1
+    If startPos < 0 Then startPos = 0
+
+    rng.SetRange startPos, fld.Result.End + 1
+    Set BibliographyWholeFieldRange = rng
     Exit Function
 
 ErrHandler:
@@ -889,7 +1230,8 @@ Private Function PatchBibliographyGaps(ByVal fields As Collection, _
         End If
 
         Dim cursor As Range
-        Set cursor = fields(1).Result.Document.Range(gapStart, gapEnd)
+        Set cursor = fields(1).Result.Duplicate
+        cursor.SetRange gapStart, gapEnd
         cursor.Delete
         cursor.Collapse wdCollapseStart
         If Not InsertBibliographyLines(cursor, lines, previousNext + 1, followingNext - 1, pref, _
@@ -916,7 +1258,10 @@ Private Function ReplaceBibliography(ByVal fields As Collection, _
 
     Dim blockEnd As Range
     Set blockEnd = BibliographyWholeFieldRange(fields(fields.Count))
-    caret.Document.Range(caret.Start, blockEnd.End).Delete
+    Dim wholeBlock As Range
+    Set wholeBlock = caret.Duplicate
+    wholeBlock.SetRange caret.Start, blockEnd.End
+    wholeBlock.Delete
     If Not InsertBibliographyLines(caret, lines, 1, lines.Count, pref, False, False) Then Exit Function
     ReplaceBibliography = True
     Exit Function
@@ -986,24 +1331,7 @@ End Function
 
 Private Function DeleteExistingBibliography(ByVal targetRange As Range) As Boolean
     On Error GoTo ErrHandler
-
-    Dim bibliographyFields As Collection
-    Set bibliographyFields = CollectBibliographyFieldsInRange(targetRange)
-    If bibliographyFields.Count = 0 Then Exit Function
-
-    Dim firstField As Field
-    Set firstField = bibliographyFields(1)
-    If firstField.Locked Then firstField.Locked = False
-    firstField.Delete
-
-    Dim i As Long
-    Dim fld As Field
-    For i = bibliographyFields.Count To 2 Step -1
-        Set fld = bibliographyFields(i)
-        If fld.Locked Then fld.Locked = False
-        fld.Result.Paragraphs(1).Range.Delete
-    Next i
-    DeleteExistingBibliography = True
+    DeleteExistingBibliography = (FieldDeleteBibliographyFieldsInRange(targetRange) > 0)
     Exit Function
 
 ErrHandler:
@@ -1137,37 +1465,6 @@ End Function
 
 
 ' --- Context and lookup helpers ---
-
-Private Function BuildCitationContext(ByVal fld As Field, _
-                                      ByVal data As Object, _
-                                      ByVal id As String) As Object
-    Dim context As Object
-    Set context = New Dictionary
-
-    Dim source As Object
-    Set source = data("source")
-
-    Dim key As Variant
-    For Each key In source.Keys
-        DictCopyKey context, CStr(key), source, CStr(key)
-    Next key
-
-    ' The identity is what the collection resolved from the code (a pasted copy
-    ' was re-keyed there); Field.Data is payload only.
-    context("id") = id
-    context("page") = FieldPageNumber(fld)
-    Set BuildCitationContext = context
-End Function
-
-Private Function FieldPageNumber(ByVal fld As Field) As Long
-    On Error GoTo ErrHandler
-    FieldPageNumber = CLng(fld.Result.Information(wdActiveEndPageNumber))
-    Exit Function
-
-ErrHandler:
-    DiagnosticsReraiseIfDev "modRefresh.FieldPageNumber"
-    FieldPageNumber = 0
-End Function
 
 Private Function FindCitationById(ByVal citationIndex As Object, ByVal citationId As String) As Object
     On Error GoTo ErrHandler

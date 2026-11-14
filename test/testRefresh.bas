@@ -25,6 +25,8 @@ Public Function RunTests() As String
     report = report & TestResult("style-name change does not refresh", TestNonCitationStyleKeysDoNotRefresh()) & vbCrLf
     m_failure = ""
     report = report & TestResult("restyle applies new Word styles", TestRestyleBibliography()) & vbCrLf
+    m_failure = ""
+    report = report & TestResult("bibliography diff in endnote story", TestEndnoteStoryBibliography()) & vbCrLf
     RunTests = report
 End Function
 
@@ -484,6 +486,116 @@ ErrHandler:
     m_failure = "duplicate line error " & CStr(Err.Number) & " from " & Err.Source & ": " & Err.Description
     EndTestArea startPos
     TestBibliographyDuplicateLineDropped = False
+End Function
+
+' A bibliography block can live in the endnote story (document-end endnotes).
+' The whole-field range and the diff must stay in that story instead of
+' addressing the main-text CP space.
+Private Function TestEndnoteStoryBibliography() As Boolean
+    On Error GoTo ErrHandler
+
+    Dim pref As Object
+    Set pref = TestBibliographyPreference()
+
+    Dim endnote As Object
+    Dim anchor As Range
+    Set anchor = ActiveDocument.Content.Duplicate
+    anchor.Collapse wdCollapseEnd
+    Set endnote = ActiveDocument.Endnotes.Add(anchor)
+    If endnote Is Nothing Then Exit Function
+
+    Dim storyStart As Range
+    Set storyStart = ActiveDocument.StoryRanges(wdEndnotesStory).Duplicate
+    storyStart.Collapse wdCollapseEnd
+    storyStart.InsertParagraphAfter
+
+    Dim titleField As Field
+    Set titleField = FieldCreateRawAddinField(storyStart, "BANYAN_BIBLIOGRAPHY test-endnote-title")
+    If titleField Is Nothing Then GoTo Finish
+    FieldWriteData titleField, TestBibliographyLine("test-endnote-title", "bibliography-title", "Old title")
+    FieldRenderStyledFieldWithStyle titleField, DictKeyString(pref, "bibliographyTitleStyle"), _
+                                    wdStyleTypeParagraph, TestRichText("Old title")
+
+    Dim entryRange As Range
+    Set entryRange = ActiveDocument.StoryRanges(wdEndnotesStory).Duplicate
+    entryRange.Collapse wdCollapseEnd
+    Dim entryField As Field
+    Set entryField = FieldCreateRawAddinField(entryRange, "BANYAN_BIBLIOGRAPHY test-endnote-entry")
+    If entryField Is Nothing Then GoTo Finish
+    FieldWriteData entryField, TestBibliographyLine("test-endnote-entry", "bibliography-entry", "Old entry")
+    FieldRenderStyledFieldWithStyle entryField, DictKeyString(pref, "bibliographyEntryStyle"), _
+                                    wdStyleTypeParagraph, TestRichText("Old entry")
+
+    Dim updated As Collection
+    Set updated = New Collection
+    updated.Add TestBibliographyLine("test-endnote-title", "bibliography-title", "New title")
+    updated.Add TestBibliographyLine("test-endnote-entry", "bibliography-entry", "New entry")
+
+    Dim storyRange As Range
+    Set storyRange = ActiveDocument.StoryRanges(wdEndnotesStory).Duplicate
+    Dim ok As Boolean
+    ok = RefreshBibliographyLinesInRange(storyRange, updated, pref)
+
+    Dim fields As Collection
+    Set fields = FieldCollectBibliographyFieldsInRange(ActiveDocument.StoryRanges(wdEndnotesStory))
+    ok = ok And (fields.Count = 2)
+    If fields.Count = 2 Then
+        ok = ok And (fields(1).Result.Text = "New title")
+        ok = ok And (fields(2).Result.Text = "New entry")
+        If fields(1).Result.Text <> "New title" Or fields(2).Result.Text <> "New entry" Then
+            m_failure = "endnote story results=" & fields(1).Result.Text & "|" & fields(2).Result.Text
+        End If
+    Else
+        m_failure = "endnote story field count=" & CStr(fields.Count)
+    End If
+
+    ' Structure replacement in the endnote story (different ids): exercises the
+    ' story-safe ReplaceBibliography range.
+    Dim replaced As Collection
+    Set replaced = New Collection
+    replaced.Add TestBibliographyLine("test-endnote-title2", "bibliography-title", "Title 2")
+    replaced.Add TestBibliographyLine("test-endnote-entry2", "bibliography-entry", "Entry 2")
+    ok = ok And RefreshBibliographyLinesInRange(ActiveDocument.StoryRanges(wdEndnotesStory), replaced, pref)
+
+    Set fields = FieldCollectBibliographyFieldsInRange(ActiveDocument.StoryRanges(wdEndnotesStory))
+    ok = ok And (fields.Count = 2)
+    If fields.Count = 2 Then
+        ok = ok And (fields(1).Result.Text = "Title 2")
+        ok = ok And (fields(2).Result.Text = "Entry 2")
+    End If
+
+    ' Gap insertion in the endnote story: same title id, a new entry id.
+    Dim patched As Collection
+    Set patched = New Collection
+    patched.Add TestBibliographyLine("test-endnote-title2", "bibliography-title", "Title 2")
+    patched.Add TestBibliographyLine("test-endnote-entry3", "bibliography-entry", "Entry 3")
+    patched.Add TestBibliographyLine("test-endnote-entry2", "bibliography-entry", "Entry 2")
+    ok = ok And RefreshBibliographyLinesInRange(ActiveDocument.StoryRanges(wdEndnotesStory), patched, pref)
+
+    Set fields = FieldCollectBibliographyFieldsInRange(ActiveDocument.StoryRanges(wdEndnotesStory))
+    ok = ok And (fields.Count = 3)
+    If fields.Count = 3 Then
+        ok = ok And (fields(2).Result.Text = "Entry 3")
+        ok = ok And (fields(3).Result.Text = "Entry 2")
+    End If
+
+Finish:
+    FieldRemoveNoteSafely endnote
+    TestEndnoteStoryBibliography = ok
+    Exit Function
+
+ErrHandler:
+    m_failure = "endnote story bibliography error " & CStr(Err.Number) & ": " & Err.Description
+    FieldRemoveNoteSafely endnote
+    TestEndnoteStoryBibliography = False
+End Function
+
+Private Function TestRichText(ByVal text As String) As Object
+    Dim content As Object
+    Set content = New Dictionary
+    content("text") = text
+    Set content("marks") = New Collection
+    Set TestRichText = content
 End Function
 
 Private Function TestCitationStyle() As Object

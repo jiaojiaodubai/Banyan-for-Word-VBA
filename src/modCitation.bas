@@ -18,11 +18,6 @@ Public Sub CitationAction()
 
     On Error GoTo ErrHandler
 
-    If Selection.StoryType <> wdMainTextStory Then
-        MsgBox CText("notInMainText", "Citations can only be inserted into the main text of the document."), vbExclamation
-        Exit Sub
-    End If
-
     Dim pref As Object
     Set pref = PreferenceEnsure()
     If pref Is Nothing Then
@@ -39,9 +34,23 @@ Public Sub CitationAction()
     Dim updated As Boolean
     Select Case citationType
         Case "intext-citation"
+            If Selection.StoryType <> wdMainTextStory Then
+                MsgBox CText("notInMainText", "Citations can only be inserted into the main text of the document."), vbExclamation
+                Exit Sub
+            End If
             updated = HandleIntextCitation(Selection.Range.Duplicate, style)
         Case "note-citation"
-            updated = HandleNoteCitation(Selection.Range.Duplicate, style)
+            If Selection.StoryType = wdMainTextStory Then
+                updated = HandleNoteCitation(Selection.Range.Duplicate, style, True)
+            ElseIf Selection.StoryType = wdFootnotesStory Or Selection.StoryType = wdEndnotesStory Then
+                ' Editing an existing note citation from inside the note is the
+                ' natural interaction in the endnote area; creating a new note is
+                ' not possible from a note story.
+                updated = HandleNoteCitation(Selection.Range.Duplicate, style, False)
+            Else
+                MsgBox CText("notInMainText", "Citations can only be inserted into the main text of the document."), vbExclamation
+                Exit Sub
+            End If
         Case Else
             MsgBox CText("noStyle", "Please set citation style in Preferences first."), vbExclamation
             Exit Sub
@@ -127,14 +136,27 @@ End Function
 
 ' --- Note citation flow ---
 
-Private Function HandleNoteCitation(ByVal targetRange As Range, ByVal style As Object) As Boolean
+Private Function HandleNoteCitation(ByVal targetRange As Range, _
+                                    ByVal style As Object, _
+                                    ByVal allowAdd As Boolean) As Boolean
+    Dim noteAtCaret As Boolean
     Dim fd As Collection
-    Set fd = FindSelectedNoteCitation(targetRange)
+    Set fd = FindSelectedNoteCitation(targetRange, noteAtCaret)
 
-    If fd Is Nothing Then
+    If Not fd Is Nothing Then
+        HandleNoteCitation = EditNoteCitation(fd, style)
+        Exit Function
+    End If
+
+    If noteAtCaret Then
+        MsgBox CText("notBanyanNoteCitation", "Please select a Banyan created note citation."), vbExclamation
+        Exit Function
+    End If
+
+    If allowAdd Then
         HandleNoteCitation = AddNoteCitation(targetRange, style)
     Else
-        HandleNoteCitation = EditNoteCitation(fd, style)
+        MsgBox CText("notBanyanNoteCitation", "Please select a Banyan created note citation."), vbExclamation
     End If
 End Function
 
@@ -148,7 +170,7 @@ Private Function AddNoteCitation(ByVal targetRange As Range, ByVal style As Obje
     Set created = FieldCreateNoteCitationAtRange(targetRange, data)
     If created Is Nothing Then Exit Function
 
-    Dim note As Footnote
+    Dim note As Object
     Dim fld As Field
     Set note = created("note")
     Set fld = created("field")
@@ -157,7 +179,7 @@ Private Function AddNoteCitation(ByVal targetRange As Range, ByVal style As Obje
     Dim source As Object
     Set source = RequestCitation(style)
     If source Is Nothing Then
-        FieldRemoveFootnoteSafely note
+        FieldRemoveNoteSafely note
         Exit Function
     End If
 
@@ -170,7 +192,7 @@ Private Function AddNoteCitation(ByVal targetRange As Range, ByVal style As Obje
 ErrHandler:
     DiagnosticsReraiseIfDev "modCitation.AddNoteCitation"
     On Error Resume Next
-    FieldRemoveFootnoteSafely note
+    FieldRemoveNoteSafely note
     On Error GoTo 0
     Err.Raise Err.Number, Err.Source, Err.Description
 End Function
@@ -225,33 +247,56 @@ ErrHandler:
     Set FindSelectedIntextCitation = Nothing
 End Function
 
-Private Function FindSelectedNoteCitation(ByVal targetRange As Range) As Collection
+' Find a Banyan note citation at the caret. Works in the main text (caret on a
+' note reference mark) and inside a note story (caret in the note body).
+' noteAtCaret reports that a note was found but it is not a Banyan citation, so
+' the caller can show a message instead of silently adding a second note.
+Private Function FindSelectedNoteCitation(ByVal targetRange As Range, _
+                                          ByRef noteAtCaret As Boolean) As Collection
     On Error GoTo ErrHandler
 
+    noteAtCaret = False
     Dim caret As Long
     caret = targetRange.End
 
-    Dim paragraph As Range
-    Set paragraph = targetRange.Paragraphs(targetRange.Paragraphs.Count).Range.Duplicate
+    Dim note As Object
+    Dim fd As Collection
 
-    Dim note As Footnote
-    Dim fld As Field
-    Dim data As Object
+    If targetRange.StoryType = wdFootnotesStory Or targetRange.StoryType = wdEndnotesStory Then
+        For Each note In ActiveDocument.Footnotes
+            If RangeContainsCaret(note.Range, caret) Then
+                noteAtCaret = True
+                Set fd = FieldFindNoteCitationInNote(note, FIELD_NOTE_KIND_FOOTNOTE)
+                Set FindSelectedNoteCitation = fd
+                Exit Function
+            End If
+        Next note
+        For Each note In ActiveDocument.Endnotes
+            If RangeContainsCaret(note.Range, caret) Then
+                noteAtCaret = True
+                Set fd = FieldFindNoteCitationInNote(note, FIELD_NOTE_KIND_ENDNOTE)
+                Set FindSelectedNoteCitation = fd
+                Exit Function
+            End If
+        Next note
+        Exit Function
+    End If
 
-    For Each note In paragraph.Footnotes
+    ' Main text: the caret must sit on the note's reference mark.
+    For Each note In ActiveDocument.Footnotes
         If RangeContainsCaret(note.Reference, caret) Then
-            For Each fld In note.Range.Fields
-                If fld.Type = wdFieldAddin Then
-                    Set data = FieldReadData(fld)
-                    If FieldIsNoteCitation(data) Then
-                        Set FindSelectedNoteCitation = MakeNoteFieldAndData(note, fld, data)
-                        Exit Function
-                    End If
-
-                    MsgBox CText("notBanyanNoteCitation", "Please select a Banyan created note citation."), vbExclamation
-                    Exit Function
-                End If
-            Next fld
+            noteAtCaret = True
+            Set fd = FieldFindNoteCitationInNote(note, FIELD_NOTE_KIND_FOOTNOTE)
+            Set FindSelectedNoteCitation = fd
+            Exit Function
+        End If
+    Next note
+    For Each note In ActiveDocument.Endnotes
+        If RangeContainsCaret(note.Reference, caret) Then
+            noteAtCaret = True
+            Set fd = FieldFindNoteCitationInNote(note, FIELD_NOTE_KIND_ENDNOTE)
+            Set FindSelectedNoteCitation = fd
+            Exit Function
         End If
     Next note
     Exit Function
@@ -389,13 +434,4 @@ Private Function MakeFieldAndData(ByVal fld As Field, ByVal data As Object) As C
     result.Add fld, "field"
     result.Add data, "data"
     Set MakeFieldAndData = result
-End Function
-
-Private Function MakeNoteFieldAndData(ByVal note As Footnote, ByVal fld As Field, ByVal data As Object) As Collection
-    Dim result As Collection
-    Set result = New Collection
-    result.Add note, "note"
-    result.Add fld, "field"
-    result.Add data, "data"
-    Set MakeNoteFieldAndData = result
 End Function

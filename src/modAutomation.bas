@@ -24,6 +24,8 @@ Option Explicit
 '   AutomationStyleList() As Collection
 '   AutomationStyleApply(styleId, styleTitle) As Boolean
 '   AutomationPreferenceStyleId() As String
+'   AutomationNoteType() As String
+'   AutomationSetNoteType(noteType) As Boolean
 '   AutomationItemsSnapshot(limit) As Long
 '   AutomationItemKeyAt(index) As String
 '   AutomationItemTitleAt(index) As String
@@ -110,6 +112,36 @@ Public Function AutomationStyleApply(ByVal styleId As String, _
 ErrHandler:
     DiagnosticsReraiseIfDev "modAutomation.AutomationStyleApply"
     AutomationStyleApply = False
+End Function
+
+
+' --- AutomationNoteType - Current document note type preference. ---
+Public Function AutomationNoteType() As String
+    AutomationNoteType = PreferenceNoteType()
+End Function
+
+
+' --- AutomationSetNoteType - Persist auto/footnote/endnote without dialogs. ---
+' Returns False when the document has no Banyan preference yet; a style must be
+' chosen first (AutomationStyleApply) so the preference can be normalized.
+Public Function AutomationSetNoteType(ByVal noteType As String) As Boolean
+    On Error GoTo ErrHandler
+
+    If noteType <> "auto" And noteType <> FIELD_NOTE_KIND_FOOTNOTE And noteType <> FIELD_NOTE_KIND_ENDNOTE Then
+        Exit Function
+    End If
+
+    Dim pref As Object
+    Set pref = PreferenceGet()
+    If pref Is Nothing Then Exit Function
+
+    pref("noteType") = noteType
+    AutomationSetNoteType = PreferenceSave(pref)
+    Exit Function
+
+ErrHandler:
+    DiagnosticsReraiseIfDev "modAutomation.AutomationSetNoteType"
+    AutomationSetNoteType = False
 End Function
 
 
@@ -417,8 +449,15 @@ End Function
 Public Function AutomationInsertPendingBibliography() As Boolean
     On Error GoTo ErrHandler
 
+    Dim globalEndnote As Boolean
+    globalEndnote = FieldIsEndnoteGlobalMode()
+
     Dim pref As Object
-    Set pref = PreferenceEnsure()
+    If globalEndnote Then
+        Set pref = PreferenceGetDocument()
+    Else
+        Set pref = PreferenceEnsure()
+    End If
     If pref Is Nothing Then Exit Function
 
     Dim data As Object
@@ -428,7 +467,14 @@ Public Function AutomationInsertPendingBibliography() As Boolean
     Set data("content") = FieldCreateRichText(BIBLIOGRAPHY_PLACEHOLDER, PLACEHOLDER_COLOR)
 
     Dim cursor As Range
-    Set cursor = DocumentEndRange()
+    If globalEndnote Then
+        Set cursor = FieldEndnoteStoryEndRange()
+        If Not cursor Is Nothing Then
+            cursor.InsertParagraphAfter
+            cursor.Collapse wdCollapseEnd
+        End If
+    End If
+    If cursor Is Nothing Then Set cursor = DocumentEndRange()
 
     Dim fld As Field
     Set fld = FieldCreateRawAddinField(cursor, FieldBibliographyCode(DictKeyString(data, "id")))

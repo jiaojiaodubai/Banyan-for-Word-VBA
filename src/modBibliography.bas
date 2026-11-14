@@ -25,46 +25,130 @@ Public Sub BibliographyAction()
 
     On Error GoTo ErrHandler
 
-    If Selection.StoryType <> wdMainTextStory Then
-        MsgBox BText("notInMainText", "Bibliography can only be inserted in the main text story."), vbExclamation
+    Dim mode As Collection
+    Set mode = GetActionMode()
+    If mode Is Nothing Then Exit Sub
+
+    Dim actionType As String
+    actionType = CStr(mode("type"))
+
+    Dim pref As Object
+    Dim inEndnoteStory As Boolean
+    inEndnoteStory = (Selection.StoryType = wdEndnotesStory)
+
+    If actionType = "edit" Then
+        Dim editField As Field
+        Set editField = mode("field")
+        If editField.Result.StoryType = wdEndnotesStory Then
+            Set pref = PreferenceGetDocument()
+        Else
+            Set pref = PreferenceEnsure()
+        End If
+        If pref Is Nothing Then
+            MsgBox BText("noStyle", "Please set citation style in Preferences first."), vbExclamation
+            Exit Sub
+        End If
+        FieldBeginBatchUpdate
+        ProgressOpen BText("progressReason", "Processing bibliography...")
+        EditBibliographyEntry editField, pref
+        ProgressClose
+        FieldEndBatchUpdate
         Exit Sub
     End If
 
-    Dim pref As Object
+    ' --- Add mode: story policy ---
+    If Selection.StoryType = wdFootnotesStory Then
+        MsgBox BText("wrongStory", "A bibliography cannot be inserted inside a footnote."), vbExclamation
+        Exit Sub
+    End If
+    If Selection.StoryType <> wdMainTextStory And Not inEndnoteStory Then
+        MsgBox BText("wrongStory", "A bibliography can only be inserted in the main text or, for endnotes, in the endnote area."), vbExclamation
+        Exit Sub
+    End If
+
+    Dim isEndnote As Boolean
+    isEndnote = (FieldNoteKindInDocument() = FIELD_NOTE_KIND_ENDNOTE)
+
+    If inEndnoteStory Then
+        If Not isEndnote Then
+            MsgBox BText("wrongStory", "A bibliography can only be inserted in the main text or, for endnotes, in the endnote area."), vbExclamation
+            Exit Sub
+        End If
+        ' The endnote story ends after the last note: this is the document-wide
+        ' "bibliography after endnotes" model, regardless of endnote location.
+        Set pref = PreferenceGetDocument()
+        If pref Is Nothing Then
+            MsgBox BText("noStyle", "Please set citation style in Preferences first."), vbExclamation
+            Exit Sub
+        End If
+        FieldBeginBatchUpdate
+        ProgressOpen BText("progressReason", "Processing bibliography...")
+        AddEndnoteGlobalBibliography pref
+        ProgressClose
+        FieldEndBatchUpdate
+        Exit Sub
+    End If
+
+    ' --- Add mode: main text ---
+
     Set pref = PreferenceEnsure()
     If pref Is Nothing Then
         MsgBox BText("noStyle", "Please set citation style in Preferences first."), vbExclamation
         Exit Sub
     End If
 
-    Dim mode As Collection
-    Set mode = GetActionMode()
-    If mode Is Nothing Then Exit Sub
+    Dim insertRange As Range
+    Set insertRange = mode("range")
 
     Dim updateRange As Range
-    Set updateRange = GetUpdateRange()
-    If updateRange Is Nothing Then Exit Sub
-
     Dim contexts As Collection
-    Set contexts = CollectCitationContexts(updateRange)
-    If contexts.Count = 0 Then
-        MsgBox BText("noCitationInRange", "No citation was found in the current section. Please add citations first."), vbExclamation
-        Exit Sub
+
+    If isEndnote Then
+        ' Endnotes (section-end or document-end): the same tail/ChapterBreak rule decides which Word
+        ' section's endnotes this main-text block covers.
+        Dim scope As Collection
+        Set scope = FieldNoteBibliographyScope(insertRange)
+        If scope Is Nothing Then
+            MsgBox BText("scopeUnknown", "Could not resolve the bibliography scope."), vbExclamation
+            Exit Sub
+        End If
+        Dim scopeStatus As String
+        scopeStatus = CStr(scope("status"))
+        If scopeStatus = "noChapterBreak" Then
+            MsgBox BText("scopeNoChapterBreak", _
+                         "Insert a Banyan chapter break first: the endnote bibliography scope is delimited by chapter breaks."), vbExclamation
+            Exit Sub
+        ElseIf scopeStatus = "ambiguousSections" Then
+            MsgBox Replace(BText("scopeAmbiguousSections", _
+                                 "This chapter range contains several Word sections with endnote citations. Insert a Banyan chapter break at the section boundary and try again."), _
+                           "{count}", CStr(scope("sectionCount"))), vbExclamation
+            Exit Sub
+        ElseIf scopeStatus = "noCitations" Then
+            MsgBox BText("noCitationInRange", "No citation was found in the resolved section. Add citations first, or insert a chapter break to choose another section."), vbExclamation
+            Exit Sub
+        End If
+
+        Set updateRange = scope("chapterRange")
+        Set contexts = CollectScopeCitationContexts(scope)
+        If contexts.Count = 0 Then
+            MsgBox BText("noCitationInRange", "No citation was found in the resolved section. Add citations first, or insert a chapter break to choose another section."), vbExclamation
+            Exit Sub
+        End If
+    Else
+        Set updateRange = GetUpdateRange()
+        If updateRange Is Nothing Then Exit Sub
+        Set contexts = CollectCitationContexts(updateRange)
+        If contexts.Count = 0 Then
+            MsgBox BText("noCitationInRange", "No citation was found in the current section. Please add citations first."), vbExclamation
+            Exit Sub
+        End If
     End If
 
     Dim batchStarted As Boolean
     FieldBeginBatchUpdate
     batchStarted = True
     ProgressOpen BText("progressReason", "Processing bibliography...")
-    ' NOTE: `mode` is a VBA Collection (see GetActionMode/MakeAddMode/
-    ' MakeEditMode), NOT a Dictionary - read it with Collection key syntax.
-    ' (DictKeyString on a Collection raises error 438: Collection has no
-    ' .Exists.) mode("range") / mode("field") below are also Collection reads.
-    If CStr(mode("type")) = "add" Then
-        AddBibliography mode("range"), updateRange, contexts, pref
-    ElseIf CStr(mode("type")) = "edit" Then
-        EditBibliographyEntry mode("field"), pref
-    End If
+    AddBibliography insertRange, updateRange, contexts, pref
     ProgressClose
     If batchStarted Then FieldEndBatchUpdate
     Exit Sub
@@ -206,6 +290,10 @@ Private Sub AddBibliography(ByVal insertRange As Range, _
     End If
 
     DeleteExistingBibliography updateRange
+    ' A main-text block switches the document to the section-scoped model: any
+    ' note-story bibliography (including the endnote-area global block) is no
+    ' longer the active block.
+    FieldDeleteBibliographyFieldsInNoteStories
     InsertBibliography insertRange, lines, pref
     Exit Sub
 
@@ -253,22 +341,7 @@ End Function
 
 Private Sub DeleteExistingBibliography(ByVal targetRange As Range)
     On Error GoTo ErrHandler
-
-    Dim bibliographyFields As Collection
-    Set bibliographyFields = CollectBibliographyFieldsInRange(targetRange)
-    If bibliographyFields.Count = 0 Then Exit Sub
-
-    Dim firstField As Field
-    Set firstField = bibliographyFields(1)
-    FieldRemoveFieldSafely firstField
-
-    Dim i As Long
-    Dim fld As Field
-    For i = bibliographyFields.Count To 2 Step -1
-        Set fld = bibliographyFields(i)
-        If fld.Locked Then fld.Locked = False
-        fld.Result.Paragraphs(1).Range.Delete
-    Next i
+    FieldDeleteBibliographyFieldsInRange targetRange
     Exit Sub
 
 ErrHandler:
@@ -307,24 +380,6 @@ Public Function RestyleBibliography(ByVal targetRange As Range, ByVal pref As Ob
 ErrHandler:
     DiagnosticsReraiseIfDev "modBibliography.RestyleBibliography"
     RestyleBibliography = False
-End Function
-
-Private Function CollectBibliographyFieldsInRange(ByVal targetRange As Range) As Collection
-    Dim result As Collection
-    Set result = New Collection
-
-    Dim fld As Field
-    Dim kind As String
-    Dim id As String
-    For Each fld In targetRange.Fields
-        If fld.Type = wdFieldAddin Then
-            If FieldParseCode(fld.Code.Text, kind, id) Then
-                If kind = FIELD_KIND_BIBLIOGRAPHY Then result.Add fld
-            End If
-        End If
-    Next fld
-
-    Set CollectBibliographyFieldsInRange = result
 End Function
 
 Private Sub InsertBibliography(ByVal targetRange As Range, ByVal lines As Collection, ByVal pref As Object)
@@ -469,6 +524,34 @@ Private Function CollectCitationContexts(ByVal targetRange As Range) As Collecti
     AddIntextContexts targetRange, byId
     AddNoteContexts targetRange, byId
 
+    Set CollectCitationContexts = ContextsFromById(byId)
+End Function
+
+' Strict ChapterBreak scope: in-text citations from the bounded chapter range
+' and note citations from the single resolved Word section.
+Private Function CollectScopeCitationContexts(ByVal scope As Collection) As Collection
+    Dim byId As Object
+    Set byId = New Dictionary
+
+    Dim chapterRange As Range
+    Set chapterRange = scope("chapterRange")
+    AddIntextContexts chapterRange, byId
+
+    Dim pairs As Collection
+    Set pairs = scope("notePairs")
+    AddNotePairsToContexts pairs, byId
+
+    Set CollectScopeCitationContexts = ContextsFromById(byId)
+End Function
+
+Private Function CollectAllNoteCitationContexts() As Collection
+    Dim byId As Object
+    Set byId = New Dictionary
+    AddNotePairsToContexts FieldCollectAllNoteCitations(), byId
+    Set CollectAllNoteCitationContexts = ContextsFromById(byId)
+End Function
+
+Private Function ContextsFromById(ByVal byId As Object) As Collection
     Dim result As Collection
     Set result = New Collection
 
@@ -477,7 +560,7 @@ Private Function CollectCitationContexts(ByVal targetRange As Range) As Collecti
         result.Add byId(key)
     Next key
 
-    Set CollectCitationContexts = result
+    Set ContextsFromById = result
 End Function
 
 Private Sub AddIntextContexts(ByVal targetRange As Range, ByVal byId As Object)
@@ -489,7 +572,7 @@ Private Sub AddIntextContexts(ByVal targetRange As Range, ByVal byId As Object)
         Set data = FieldReadData(fd("field"))
         If Not data Is Nothing Then
             Dim context As Object
-            Set context = BuildCitationContext(fd("field"), data, CStr(fd("id")))
+            Set context = FieldCitationContext(fd("field"), data, CStr(fd("id")), "")
             AddContextById byId, context
         End If
     Next fd
@@ -500,22 +583,26 @@ ErrHandler:
 End Sub
 
 Private Sub AddNoteContexts(ByVal targetRange As Range, ByVal byId As Object)
+    AddNotePairsToContexts FieldCollectNoteCitationsInRange(targetRange), byId
+End Sub
+
+Private Sub AddNotePairsToContexts(ByVal pairs As Collection, ByVal byId As Object)
     On Error GoTo ErrHandler
 
     Dim fd As Variant
-    For Each fd In FieldCollectNoteCitationFootnotesInRange(targetRange)
+    For Each fd In pairs
         Dim data As Object
         Set data = FieldReadData(fd("field"))
         If Not data Is Nothing Then
             Dim context As Object
-            Set context = BuildCitationContext(fd("field"), data, CStr(fd("id")))
+            Set context = FieldCitationContext(fd("field"), data, CStr(fd("id")), CStr(fd("kind")))
             AddContextById byId, context
         End If
     Next fd
     Exit Sub
 
 ErrHandler:
-    DiagnosticsReraiseIfDev "modBibliography.AddNoteContexts"
+    DiagnosticsReraiseIfDev "modBibliography.AddNotePairsToContexts"
 End Sub
 
 Private Sub AddContextById(ByVal byId As Object, ByVal context As Object)
@@ -530,45 +617,62 @@ Private Sub AddContextById(ByVal byId As Object, ByVal context As Object)
     byId.Add contextId, context
 End Sub
 
-Private Function BuildCitationContext(ByVal fld As Field, _
-                                      ByVal data As Object, _
-                                      ByVal id As String) As Object
+
+' --- Endnote-area global bibliography ---------------------------------------
+
+' Insert the document-wide bibliography after the last endnote. Word treats the
+' inserted paragraphs as part of the last note; this is the only native way to
+' show a bibliography after the endnote pool.
+Private Sub AddEndnoteGlobalBibliography(ByVal pref As Object)
     On Error GoTo ErrHandler
 
-    Dim context As Object
-    Set context = New Dictionary
+    Dim contexts As Collection
+    Set contexts = CollectAllNoteCitationContexts()
+    If contexts.Count = 0 Then
+        MsgBox BText("noCitationInRange", "No note citation was found in the document. Please add citations first."), vbExclamation
+        Exit Sub
+    End If
 
-    If Not DictHasKey(data, "source") Then Exit Function
-    If Not DictIsDictionary(data("source")) Then Exit Function
+    Dim response As Object
+    Set response = RequestRefresh(pref("style"), contexts, DictKeyBool(pref, "syncItems"))
+    If response Is Nothing Then
+        MsgBox BText("refreshFailed", "Failed to fetch bibliography data."), vbExclamation
+        Exit Sub
+    End If
 
-    Dim source As Object
-    Set source = data("source")
+    Dim lines As Collection
+    Set lines = ExtractBibliographyLines(response)
+    If lines.Count = 0 Then
+        MsgBox BText("invalidBibliographyLine", "Invalid bibliography data returned by server."), vbExclamation
+        Exit Sub
+    End If
 
-    Dim key As Variant
-    For Each key In source.Keys
-        DictCopyKey context, CStr(key), source, CStr(key)
-    Next key
+    ' Validate the insertion target BEFORE deleting anything: a missing endnote
+    ' story must not leave the document without its bibliography.
+    Dim cursor As Range
+    Set cursor = FieldEndnoteStoryEndRange()
+    If cursor Is Nothing Then
+        MsgBox BText("endnoteStoryMissing", "The document has no endnote area to insert the bibliography into."), vbExclamation
+        Exit Sub
+    End If
 
-    ' The identity is what the collection resolved from the code.
-    context("id") = id
-    context("page") = FieldPageNumber(fld)
-    Set BuildCitationContext = context
-    Exit Function
+    ' Switch to the global model: no main-text block and no note-story block.
+    FieldDeleteBibliographyFieldsInRange ActiveDocument.Content
+    FieldDeleteBibliographyFieldsInNoteStories
+
+    ' Re-read the end of the story after deletion (the old block may have been
+    ' the last paragraphs), then start the new block on a fresh paragraph.
+    Set cursor = FieldEndnoteStoryEndRange()
+    If cursor Is Nothing Then Exit Sub
+    cursor.InsertParagraphAfter
+    cursor.Collapse wdCollapseEnd
+    InsertBibliography cursor, lines, pref
+    Exit Sub
 
 ErrHandler:
-    DiagnosticsReraiseIfDev "modBibliography.BuildCitationContext"
-    Set BuildCitationContext = Nothing
-End Function
-
-Private Function FieldPageNumber(ByVal fld As Field) As Long
-    On Error GoTo ErrHandler
-    FieldPageNumber = CLng(fld.Result.Information(wdActiveEndPageNumber))
-    Exit Function
-
-ErrHandler:
-    DiagnosticsReraiseIfDev "modBibliography.FieldPageNumber"
-    FieldPageNumber = 0
-End Function
+    DiagnosticsReraiseIfDev "modBibliography.AddEndnoteGlobalBibliography"
+    Err.Raise Err.Number, Err.Source, Err.Description
+End Sub
 
 
 ' --- HTTP ---
@@ -697,7 +801,12 @@ Private Sub EnsureBibliographyI10n()
 
     I10nRegisterTable msoLanguageIDSimplifiedChinese, "bibliography", _
         "dialogTitle", "Banyan 参考文献表", _
-        "notInMainText", "参考文献表只能插入在主文档正文中。", _
+        "wrongStory", "参考文献表只能插入正文，或（尾注文档）尾注区域中。", _
+        "insertInEndnoteArea", "本文档的尾注位于文档末尾。请把光标放在最后一个尾注之后（尾注区域），再插入参考文献表。", _
+        "scopeUnknown", "无法解析参考文献表的收集范围。", _
+        "scopeNoChapterBreak", "请先插入 Banyan 章节分隔符：小节末尾尾注的参考文献范围由章节分隔符界定。", _
+        "scopeAmbiguousSections", "当前章节范围内有 {count} 个 Word 小节包含尾注引注。请在小节边界插入 Banyan 章节分隔符后再插入。", _
+        "endnoteStoryMissing", "文档没有尾注区域，无法在尾注之后插入参考文献表。", _
         "multipleFields", "检测到多个域，请只选择一个书目条目域或将光标放在要插入书目的位置。", _
         "notBanyanBibliographyEntry", "请选择 Banyan 创建的书目条目域。", _
         "noStyle", "请先在设置中选择引用样式。", _
@@ -710,7 +819,12 @@ Private Sub EnsureBibliographyI10n()
 
     I10nRegisterTable msoLanguageIDEnglishUS, "bibliography", _
         "dialogTitle", "Banyan Bibliography", _
-        "notInMainText", "Bibliography can only be inserted in the main text story.", _
+        "wrongStory", "A bibliography can only be inserted in the main text or, for endnotes, in the endnote area.", _
+        "insertInEndnoteArea", "This document's endnotes are at the end of the document. Place the cursor after the last endnote (in the endnote area) and insert the bibliography there.", _
+        "scopeUnknown", "Could not resolve the bibliography scope.", _
+        "scopeNoChapterBreak", "Insert a Banyan chapter break first: the endnote bibliography scope is delimited by chapter breaks.", _
+        "scopeAmbiguousSections", "This chapter range contains {count} Word sections with endnote citations. Insert a Banyan chapter break at the section boundary and try again.", _
+        "endnoteStoryMissing", "The document has no endnote area to insert the bibliography into.", _
         "multipleFields", "Multiple fields detected. Select only one bibliography entry field or place the cursor where you want to insert bibliography.", _
         "notBanyanBibliographyEntry", "Please select a Banyan created bibliography entry field.", _
         "noStyle", "Please set citation style in Preferences first.", _

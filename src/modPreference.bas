@@ -11,7 +11,7 @@ Option Explicit
 '           Chapter 2+ overrides     -> ChapterBreak ADDIN fields (modChapterBreak)
 '
 ' Public types (all Dictionary-based):
-'   Preference        - { syncItems, refreshAll, style, extraSource,
+'   Preference        - { syncItems, refreshAll, noteType, style, extraSource,
 '                         bibliographyTitleStyle, bibliographyEntryStyle }
 '   PrefStyle         - { id, title, citationType, options? }
 '   CitationSource    - Dictionary
@@ -20,6 +20,8 @@ Option Explicit
 '   PreferenceGet()       -> Dictionary or Nothing
 '   PreferenceEnsure()    -> Dictionary or Nothing; creates property if needed
 '   PreferenceSave(pref)  -> Boolean success
+'   PreferenceNoteType()  -> "auto" | "footnote" | "endnote" (global only)
+'   PreferenceGetDocument()-> Dictionary or Nothing (global, no chapter merge)
 '   PreferenceFetchStyle(currentStyle) -> Dictionary or Nothing
 '   PreferenceInit()      -> no-op retained for API compatibility
 '   RemovePreferencePart()-> deletes the property
@@ -49,6 +51,32 @@ End Sub
 Public Function PreferenceGet() As Object   ' Dictionary
     PreferenceInit
     Set PreferenceGet = GetPreferenceInternal()
+End Function
+
+
+' --- PreferenceGetDocument - Global preference (no ChapterBreak merge). ---
+' The endnote-area (global) bibliography must ignore chapter overrides: the
+' note pool and its single bibliography block belong to the whole document.
+Public Function PreferenceGetDocument() As Object
+    PreferenceInit
+    Set PreferenceGetDocument = GetPrefFromDocumentProperty()
+End Function
+
+
+' --- PreferenceNoteType - Footnote/endnote choice for new note citations. ---
+' "auto" means the caller decides from the document's actual notes.
+Public Function PreferenceNoteType() As String
+    PreferenceNoteType = "auto"
+
+    Dim pref As Object
+    Set pref = GetPrefFromDocumentProperty()
+    If pref Is Nothing Then Exit Function
+
+    Dim noteType As String
+    noteType = DictKeyString(pref, "noteType")
+    If noteType = "footnote" Or noteType = "endnote" Then
+        PreferenceNoteType = noteType
+    End If
 End Function
 
 
@@ -89,7 +117,6 @@ End Function
 ' --- PreferenceFetchStyle - Ask the backend for a Banyan citation style. ---
 ' currentStyle is passed so the backend can show or
 ' update the current selection when supported.
-
 Public Function PreferenceFetchStyle(Optional ByVal currentStyle As Variant) As Object
     If IsMissing(currentStyle) Then
         Set PreferenceFetchStyle = FetchStyleFromBackend()
@@ -160,6 +187,8 @@ Private Function GetPreferenceInternal() As Object
     Set merged = New Dictionary
     merged("syncItems") = partPref("syncItems")
     merged("refreshAll") = partPref("refreshAll")
+    ' noteType is a global switch: ChapterBreak overrides do not carry it.
+    merged("noteType") = DictKeyString(partPref, "noteType")
     DictCopyKey merged, "style", chData, "style"
     CopyOptionalDictionaryValue merged, "extraSource", chData, "extraSource", Null
     merged("bibliographyTitleStyle") = GetDictionaryString(chData, "bibliographyTitleStyle", DictKeyString(partPref, "bibliographyTitleStyle"))
@@ -185,6 +214,7 @@ Private Function SavePreferenceInternal(ByVal pref As Object) As Boolean
         Else
             docPref("syncItems") = pref("syncItems")
             docPref("refreshAll") = pref("refreshAll")
+            docPref("noteType") = DictKeyString(pref, "noteType")
         End If
         If Not SaveDocumentProperty(docPref) Then Exit Function
         SavePreferenceInternal = SaveChapterBreakPrefs(chBreak, pref)
@@ -244,6 +274,7 @@ Private Function CreatePreference() As Object
     Set pref = New Dictionary
     pref("syncItems") = True
     pref("refreshAll") = True
+    pref("noteType") = "auto"
     Set pref("style") = GetPrefStyle(DictKeyString(style, "id"), DictKeyString(style, "title"), DictKeyString(style, "citationType"), DictKeyObject(style, "options"))
     pref("extraSource") = Null
     pref("bibliographyTitleStyle") = DefaultBibTitleStyle()
@@ -456,6 +487,10 @@ Private Function NormalizePreference(ByVal pref As Object) As Boolean
 
     If Not pref.Exists("syncItems") Then pref("syncItems") = True
     If Not pref.Exists("refreshAll") Then pref("refreshAll") = True
+    If Not pref.Exists("noteType") Then pref("noteType") = "auto"
+    Dim noteType As String
+    noteType = DictKeyString(pref, "noteType")
+    If noteType <> "footnote" And noteType <> "endnote" Then pref("noteType") = "auto"
     If Not pref.Exists("style") Then GoTo InvalidPreference
     If Not DictKeyIsObject(pref, "style") Then GoTo InvalidPreference
     If Not DictKeyObject(pref, "style").Exists("id") Then GoTo InvalidPreference

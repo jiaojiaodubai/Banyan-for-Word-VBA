@@ -282,7 +282,8 @@ Private Function UnlinkBanyanFields() As Object
     stats("failed") = 0
 
     UnlinkMainTextFields stats
-    UnlinkFootnoteFields stats
+    UnlinkNoteFields stats, FIELD_NOTE_KIND_FOOTNOTE
+    UnlinkNoteFields stats, FIELD_NOTE_KIND_ENDNOTE
 
     Set UnlinkBanyanFields = stats
 End Function
@@ -303,25 +304,35 @@ ErrHandler:
     DiagnosticsReraiseIfDev "modFinalize.UnlinkMainTextFields"
 End Sub
 
-Private Sub UnlinkFootnoteFields(ByVal stats As Object)
+Private Sub UnlinkNoteFields(ByVal stats As Object, ByVal noteKind As String)
     On Error GoTo ErrHandler
 
     Dim i As Long
     Dim j As Long
-    Dim note As Footnote
+    Dim note As Object
     Dim fields As Fields
 
-    For i = ActiveDocument.Footnotes.Count To 1 Step -1
-        Set note = ActiveDocument.Footnotes(i)
-        Set fields = note.Range.Fields
-        For j = fields.Count To 1 Step -1
-            FinalizeOneField fields(j), stats
-        Next j
-    Next i
+    If noteKind = FIELD_NOTE_KIND_ENDNOTE Then
+        For i = ActiveDocument.Endnotes.Count To 1 Step -1
+            Set note = ActiveDocument.Endnotes(i)
+            Set fields = note.Range.Fields
+            For j = fields.Count To 1 Step -1
+                FinalizeOneField fields(j), stats
+            Next j
+        Next i
+    Else
+        For i = ActiveDocument.Footnotes.Count To 1 Step -1
+            Set note = ActiveDocument.Footnotes(i)
+            Set fields = note.Range.Fields
+            For j = fields.Count To 1 Step -1
+                FinalizeOneField fields(j), stats
+            Next j
+        Next i
+    End If
     Exit Sub
 
 ErrHandler:
-    DiagnosticsReraiseIfDev "modFinalize.UnlinkFootnoteFields"
+    DiagnosticsReraiseIfDev "modFinalize.UnlinkNoteFields"
 End Sub
 
 Private Sub FinalizeOneField(ByVal fld As Field, ByVal stats As Object)

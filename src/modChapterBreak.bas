@@ -25,6 +25,11 @@ Option Explicit
 '   FindPreviousChapterBreak() -> Collection { "field", "data" } or Nothing
 '   FindNextChapterBreak()     -> Collection { "field", "data" } or Nothing
 '   GetUpdateRange()           -> Word.Range between adjacent chapter breaks
+'   GetUpdateRangeAtPosition(position) -> Word.Range, or Nothing when the
+'                                 document has no ChapterBreak at all
+'   GetChapterBreakBoundsAtPosition(position, prevStart, nextStart, hasPrev, hasNext)
+'   GetUpdateRangeForSelection() -> chapter range for a main-text or note-story
+'                                 Selection (maps a note to its reference)
 '   CanInsertChapterBreakAtSelection() -> Boolean
 '
 ' Dependencies: modJson, modI10n, modPreference
@@ -209,6 +214,156 @@ Public Function GetUpdateRange() As Range
 ErrHandler:
     DiagnosticsReraiseIfDev "modChapterBreak.GetUpdateRange"
     Set GetUpdateRange = Nothing
+End Function
+
+
+' --- GetChapterBreakBoundsAtPosition -------------------------------------------------
+' Position-based variant of GetUpdateRange that never moves the Selection.
+' Returns the [previous ChapterBreak, next ChapterBreak) bounds around
+' `position`; missing sides fall back to Content.Start/End. Returns False when
+' the document contains no ChapterBreak field at all, so callers that need an
+' explicit chapter range can stop instead of guessing one.
+
+Public Function GetChapterBreakBoundsAtPosition(ByVal position As Long, _
+                                                ByRef prevStart As Long, _
+                                                ByRef nextStart As Long, _
+                                                ByRef hasPrev As Boolean, _
+                                                ByRef hasNext As Boolean) As Boolean
+    On Error GoTo ErrHandler
+
+    prevStart = ActiveDocument.Content.Start
+    nextStart = ActiveDocument.Content.End
+    hasPrev = False
+    hasNext = False
+
+    Dim found As Boolean
+    found = False
+
+    Dim fld As Field
+    For Each fld In ActiveDocument.Content.Fields
+        If fld.Type = wdFieldAddin Then
+            If FieldHasCodeKind(fld, FIELD_KIND_CHAPTER) Then
+                found = True
+                Dim breakPos As Long
+                breakPos = FieldStart(fld)
+                If breakPos < position Then
+                    If (Not hasPrev) Or breakPos > prevStart Then
+                        prevStart = breakPos
+                        hasPrev = True
+                    End If
+                ElseIf breakPos >= position Then
+                    If (Not hasNext) Or breakPos < nextStart Then
+                        nextStart = breakPos
+                        hasNext = True
+                    End If
+                End If
+            End If
+        End If
+    Next fld
+
+    GetChapterBreakBoundsAtPosition = found
+    Exit Function
+
+ErrHandler:
+    DiagnosticsReraiseIfDev "modChapterBreak.GetChapterBreakBoundsAtPosition"
+    GetChapterBreakBoundsAtPosition = False
+End Function
+
+
+' --- GetUpdateRangeAtPosition - Chapter range around a main-text position. ---
+' Returns Nothing when the document has no ChapterBreak: endnote bibliography
+' scope resolution requires an explicit ChapterBreak and must not fall back to
+' the whole document silently.
+
+Public Function GetUpdateRangeAtPosition(ByVal position As Long) As Range
+    On Error GoTo ErrHandler
+
+    Dim prevStart As Long
+    Dim nextStart As Long
+    Dim hasPrev As Boolean
+    Dim hasNext As Boolean
+
+    If Not GetChapterBreakBoundsAtPosition(position, prevStart, nextStart, hasPrev, hasNext) Then
+        Exit Function
+    End If
+
+    If nextStart < prevStart Then nextStart = prevStart
+    Set GetUpdateRangeAtPosition = ActiveDocument.Range(prevStart, nextStart)
+    Exit Function
+
+ErrHandler:
+    DiagnosticsReraiseIfDev "modChapterBreak.GetUpdateRangeAtPosition"
+    Set GetUpdateRangeAtPosition = Nothing
+End Function
+
+
+' --- GetUpdateRangeForSelection - Range for a Selection in any story. ---
+' A Selection inside a note has no chapter range of its own; map it to the
+' note's reference mark in the main text first. Restores nothing because this
+' function never changes the Selection.
+
+Public Function GetUpdateRangeForSelection() As Range
+    On Error GoTo ErrHandler
+
+    If Selection.StoryType = wdMainTextStory Then
+        Set GetUpdateRangeForSelection = GetUpdateRange()
+        Exit Function
+    End If
+
+    Dim referenceStart As Long
+    referenceStart = NoteReferenceStartAtSelection()
+    If referenceStart < 0 Then Exit Function
+
+    Dim chapterRange As Range
+    Set chapterRange = GetUpdateRangeAtPosition(referenceStart)
+    If chapterRange Is Nothing Then
+        ' No ChapterBreak: the document is one chapter (same fallback as
+        ' GetUpdateRange and the in-text path).
+        Set chapterRange = ActiveDocument.Content
+    End If
+    Set GetUpdateRangeForSelection = chapterRange
+    Exit Function
+
+ErrHandler:
+    DiagnosticsReraiseIfDev "modChapterBreak.GetUpdateRangeForSelection"
+    Set GetUpdateRangeForSelection = Nothing
+End Function
+
+Private Function NoteReferenceStartAtSelection() As Long
+    On Error GoTo ErrHandler
+
+    Dim caret As Long
+    caret = Selection.Range.End
+
+    NoteReferenceStartAtSelection = -1
+
+    If Selection.StoryType = wdEndnotesStory Then
+        Dim note As Endnote
+        For Each note In ActiveDocument.Endnotes
+            If RangeContainsCaret(note.Range, caret) Then
+                NoteReferenceStartAtSelection = note.Reference.Start
+                Exit Function
+            End If
+        Next note
+    ElseIf Selection.StoryType = wdFootnotesStory Then
+        Dim fn As Footnote
+        For Each fn In ActiveDocument.Footnotes
+            If RangeContainsCaret(fn.Range, caret) Then
+                NoteReferenceStartAtSelection = fn.Reference.Start
+                Exit Function
+            End If
+        Next fn
+    End If
+
+    Exit Function
+
+ErrHandler:
+    DiagnosticsReraiseIfDev "modChapterBreak.NoteReferenceStartAtSelection"
+    NoteReferenceStartAtSelection = -1
+End Function
+
+Private Function RangeContainsCaret(ByVal targetRange As Range, ByVal caret As Long) As Boolean
+    RangeContainsCaret = (targetRange.Start <= caret And targetRange.End >= caret)
 End Function
 
 

@@ -3,3 +3,5 @@
 
 # Windows/Office temp files
 *.tmp
+
+internal/

@@ -31,6 +31,12 @@ Public Function RunTests() As String
     report = report & TestResult("render rich text (bold/color/link)", TestFieldRenderRichText()) & vbCrLf
     report = report & TestResult("render from Field.Data (no content)", TestFieldRenderFromData()) & vbCrLf
     report = report & TestResult("note citation create + reference", TestFieldNoteCitation()) & vbCrLf
+    report = report & TestResult("endnote citation create + context kind", TestFieldEndnoteCitation()) & vbCrLf
+    report = report & TestResult("endnote rebuild on reference change", TestFieldEndnoteRebuild()) & vbCrLf
+    report = report & TestResult("endnote bibliography scope (strict/relaxed)", TestFieldEndnoteScope()) & vbCrLf
+    report = report & TestResult("endnote story bibliography insertion", TestFieldEndnoteStoryInsertion()) & vbCrLf
+    report = report & TestResult("note-story bibliography cleanup", TestFieldNoteStoryBibliographyCleanup()) & vbCrLf
+    report = report & TestResult("note conversion replaces only the field", TestFieldNoteConversionKeepsBody()) & vbCrLf
     report = report & TestResult("note source-only refresh writes data (no rebuild)", TestFieldRebuildNoteCitationNoop()) & vbCrLf
     report = report & TestResult("note refresh same reference (no rebuild)", TestFieldRebuildNoteCitation()) & vbCrLf
     report = report & TestResult("note rebuild on reference change (rich copy)", TestFieldRebuildNoteCitationRefChange()) & vbCrLf
@@ -318,6 +324,15 @@ Private Function TestFieldCreateIntext() As Boolean
     Else
         ok = ok And (CStr(rd("id")) = "test-int-1")
         ok = ok And (CStr(rd("type")) = "intext-citation")
+    End If
+
+    ' In-text contexts carry the no-page sentinel and no note kind.
+    Dim context As Object
+    Set context = FieldCitationContext(fld, data, "test-int-1", "")
+    ok = ok And (Not context Is Nothing)
+    If Not context Is Nothing Then
+        ok = ok And (CLng(context("page")) = 0)
+        ok = ok And (Not DictHasKey(context, "noteType"))
     End If
 
     FieldRemoveFieldSafely fld
@@ -702,7 +717,10 @@ Private Function TestFieldNoteRenumberRebuild() As Boolean
     Set rngA = TestDocEndRange(doc)
     Dim createdA As Collection
     Set createdA = FieldCreateNoteCitationAtRange(rngA, dataA)
-    If createdA Is Nothing Then Exit Function
+    If createdA Is Nothing Then
+        m_failure = "renumber createdA Nothing"
+        Exit Function
+    End If
 
     Dim noteA As Footnote
     Dim fldA As Field
@@ -746,7 +764,10 @@ Private Function TestFieldNoteRenumberRebuild() As Boolean
     rngB.Collapse wdCollapseStart
     Dim createdB As Collection
     Set createdB = FieldCreateNoteCitationAtRange(rngB, dataB)
-    If createdB Is Nothing Then Exit Function
+    If createdB Is Nothing Then
+        m_failure = "renumber createdB Nothing"
+        Exit Function
+    End If
 
     Dim noteB As Footnote
     Dim fldB As Field
@@ -765,7 +786,10 @@ Private Function TestFieldNoteRenumberRebuild() As Boolean
 
     Dim rebuiltB As Collection
     Set rebuiltB = FieldRebuildNoteCitationAtRange(noteB, fldB, updatedB)
-    If rebuiltB Is Nothing Then Exit Function
+    If rebuiltB Is Nothing Then
+        m_failure = "renumber rebuiltB Nothing"
+        Exit Function
+    End If
     Dim noteB2 As Footnote
     Dim fldB2 As Field
     Set noteB2 = rebuiltB("note")
@@ -788,7 +812,10 @@ Private Function TestFieldNoteRenumberRebuild() As Boolean
 
     Dim rebuiltA As Collection
     Set rebuiltA = FieldRebuildNoteCitationAtRange(noteA, fldA, updatedA)
-    If rebuiltA Is Nothing Then Exit Function
+    If rebuiltA Is Nothing Then
+        m_failure = "renumber rebuiltA Nothing"
+        Exit Function
+    End If
     Dim noteA2 As Footnote
     Dim fldA2 As Field
     Set noteA2 = rebuiltA("note")
@@ -811,6 +838,13 @@ Private Function TestFieldNoteRenumberRebuild() As Boolean
     ok = ok And (doc.Footnotes.Item(1).Reference.Text = "[1]")
     ok = ok And (doc.Footnotes.Item(2).Reference.Text = "[2]")
 
+    If Not ok Then
+        m_failure = "count=" & CStr(doc.Footnotes.Count)
+        If doc.Footnotes.Count >= 1 Then m_failure = m_failure & "; first=" & doc.Footnotes.Item(1).Reference.Text
+        If doc.Footnotes.Count >= 2 Then m_failure = m_failure & "; second=" & doc.Footnotes.Item(2).Reference.Text
+        m_failure = m_failure & "; aText=" & noteA2.Range.Text & "; bText=" & noteB2.Range.Text
+    End If
+
     ' cleanup
     FieldRemoveFootnoteSafely noteB2
     FieldRemoveFootnoteSafely noteA2
@@ -818,6 +852,12 @@ Private Function TestFieldNoteRenumberRebuild() As Boolean
     Exit Function
 
 ErrHandler:
+    m_failure = "renumber error " & CStr(Err.Number) & ": " & Err.Description
+    On Error Resume Next
+    If Not noteA2 Is Nothing Then FieldRemoveFootnoteSafely noteA2
+    If Not noteB2 Is Nothing Then FieldRemoveFootnoteSafely noteB2
+    If Not noteA Is Nothing Then FieldRemoveFootnoteSafely noteA
+    If Not noteB Is Nothing Then FieldRemoveFootnoteSafely noteB
     TestFieldNoteRenumberRebuild = False
 End Function
 
@@ -1559,6 +1599,436 @@ ErrHandler:
 End Function
 
 
+Private Function TestFieldEndnoteCitation() As Boolean
+    On Error GoTo ErrHandler
+    If ActiveDocument Is Nothing Then Exit Function
+
+    Dim doc As Document
+    Set doc = ActiveDocument
+    Dim before As Long
+    before = doc.Endnotes.Count
+
+    Dim data As Object
+    Set data = FieldCreatePlaceholderNoteCitationData("test-endnote-1")
+    Set data("reference") = TestRichText("[E1]")
+
+    Dim created As Collection
+    Set created = FieldCreateNoteCitationAtRange(TestDocEndRange(doc), data, FIELD_NOTE_KIND_ENDNOTE)
+    If created Is Nothing Then Exit Function
+
+    Dim note As Object
+    Dim fld As Field
+    Set note = created("note")
+    Set fld = created("field")
+
+    Dim ok As Boolean
+    ok = (CStr(created("kind")) = FIELD_NOTE_KIND_ENDNOTE)
+    ok = ok And (doc.Endnotes.Count = before + 1)
+    ok = ok And (note.Range.StoryType = wdEndnotesStory)
+    ok = ok And (note.Reference.Text = "[E1]")
+    ok = ok And (fld.Type = wdFieldAddin)
+    ok = ok And (fld.Result.Style.NameLocal = doc.Styles(wdStyleEndnoteText).NameLocal)
+
+    Dim pairs As Collection
+    Set pairs = FieldCollectAllNoteCitations()
+    Dim found As Boolean
+    Dim pair As Variant
+    For Each pair In pairs
+        If CStr(pair("id")) = "test-endnote-1" Then
+            found = (CStr(pair("kind")) = FIELD_NOTE_KIND_ENDNOTE)
+        End If
+    Next pair
+    ok = ok And found
+
+    Dim context As Object
+    Set context = FieldCitationContext(fld, data, "test-endnote-1", FIELD_NOTE_KIND_ENDNOTE)
+    ok = ok And (Not context Is Nothing)
+    If Not context Is Nothing Then
+        ok = ok And (CLng(context("page")) = 0)
+        ok = ok And (DictKeyString(context, "noteType") = FIELD_NOTE_KIND_ENDNOTE)
+    End If
+
+    FieldRemoveNoteSafely note
+    ok = ok And (doc.Endnotes.Count = before)
+    TestFieldEndnoteCitation = ok
+    Exit Function
+
+ErrHandler:
+    m_failure = "endnote citation error " & CStr(Err.Number) & ": " & Err.Description
+    TestFieldEndnoteCitation = False
+End Function
+
+Private Function TestFieldEndnoteRebuild() As Boolean
+    On Error GoTo ErrHandler
+    If ActiveDocument Is Nothing Then Exit Function
+
+    Dim doc As Document
+    Set doc = ActiveDocument
+    Dim before As Long
+    before = doc.Endnotes.Count
+
+    Dim data As Object
+    Set data = FieldCreatePlaceholderNoteCitationData("test-endnote-rebuild")
+    Set data("reference") = TestRichText("[E1]")
+
+    Dim created As Collection
+    Set created = FieldCreateNoteCitationAtRange(TestDocEndRange(doc), data, FIELD_NOTE_KIND_ENDNOTE)
+    If created Is Nothing Then Exit Function
+
+    Dim oldNote As Object
+    Dim oldField As Field
+    Set oldNote = created("note")
+    Set oldField = created("field")
+    oldNote.Range.InsertAfter " USER-TAIL"
+
+    Dim updated As Object
+    Set updated = FieldCreatePlaceholderNoteCitationData("test-endnote-rebuild")
+    Set updated("reference") = TestRichText("[E2]")
+    Set updated("content") = FieldCreateRichText("UPDATED-CONTENT")
+
+    Dim rebuilt As Collection
+    Set rebuilt = FieldRebuildNoteCitationAtRange(oldNote, oldField, updated, FIELD_NOTE_KIND_ENDNOTE)
+    If rebuilt Is Nothing Then
+        FieldRemoveNoteSafely oldNote
+        Exit Function
+    End If
+
+    Dim newNote As Object
+    Dim newField As Field
+    Set newNote = rebuilt("note")
+    Set newField = rebuilt("field")
+
+    Dim ok As Boolean
+    ok = (Not newNote Is oldNote)
+    ok = ok And (newNote.Reference.Text = "[E2]")
+    ok = ok And (InStr(1, newNote.Range.Text, "USER-TAIL", vbBinaryCompare) > 0)
+    ok = ok And (newField.Result.Text = "UPDATED-CONTENT")
+
+    FieldRemoveNoteSafely newNote
+    ok = ok And (doc.Endnotes.Count = before)
+    TestFieldEndnoteRebuild = ok
+    Exit Function
+
+ErrHandler:
+    m_failure = "endnote rebuild error " & CStr(Err.Number) & ": " & Err.Description
+    TestFieldEndnoteRebuild = False
+End Function
+
+Private Function TestFieldEndnoteScope() As Boolean
+    On Error GoTo ErrHandler
+    If ActiveDocument Is Nothing Then Exit Function
+
+    Dim doc As Document
+    Set doc = ActiveDocument
+    Dim endnotesBefore As Long
+    endnotesBefore = doc.Endnotes.Count
+    Dim footnotesBefore As Long
+    footnotesBefore = doc.Footnotes.Count
+
+    Dim areaStart As Long
+    areaStart = doc.Content.End
+    Dim cursor As Range
+    Set cursor = doc.Content.Duplicate
+    cursor.Collapse wdCollapseEnd
+    cursor.InsertAfter "SCOPE-S1-BODY. "
+
+    ' Endnote in section 1.
+    Dim refRange As Range
+    Set refRange = doc.Range(areaStart + 3, areaStart + 3)
+    Dim data As Object
+    Set data = FieldCreatePlaceholderNoteCitationData("test-scope-endnote")
+    Dim created As Collection
+    Set created = FieldCreateNoteCitationAtRange(refRange, data, FIELD_NOTE_KIND_ENDNOTE)
+    If created Is Nothing Then Exit Function
+    Dim note As Object
+    Set note = created("note")
+
+    Dim ok As Boolean
+
+    ' Relaxed: [insertion point, document end] contains no endnote. The user can
+    ' only mean the endnotes before it, so a ChapterBreak is optional.
+    Dim anchorEnd As Range
+    Set anchorEnd = TestDocEndRange(doc)
+    Dim relaxedScope As Collection
+    Set relaxedScope = FieldNoteBibliographyScope(anchorEnd)
+    ok = (Not relaxedScope Is Nothing)
+    If ok Then
+        ok = (CStr(relaxedScope("status")) = "ok")
+        ok = ok And (Not CBool(relaxedScope("strict")))
+        ok = ok And (relaxedScope("notePairs").Count = 1)
+    End If
+
+    ' Invalid: no endnote before the insertion point (tail has the only note).
+    Dim beforeScope As Collection
+    Set beforeScope = FieldNoteBibliographyScope(doc.Range(note.Reference.Start, note.Reference.Start))
+    ok = ok And (Not beforeScope Is Nothing)
+    If Not beforeScope Is Nothing Then
+        ok = ok And (CStr(beforeScope("status")) = "noCitations")
+    End If
+
+    ' New Word section without endnotes.
+    Set cursor = doc.Content.Duplicate
+    cursor.Collapse wdCollapseEnd
+    cursor.InsertAfter " SCOPE-S1-TAIL. " & vbCrLf
+    Set cursor = doc.Content.Duplicate
+    cursor.Collapse wdCollapseEnd
+    cursor.InsertBreak 2 ' wdSectionBreakNextPage
+    Set cursor = doc.Content.Duplicate
+    cursor.Collapse wdCollapseEnd
+    cursor.InsertAfter "SCOPE-S2-BODY. "
+
+    ' Relaxed again: the insertion point is after every endnote reference (the
+    ' S2 endnote does not exist yet), so the whole chapter range is collected.
+    Dim anchorS2 As Range
+    Set anchorS2 = doc.Range(doc.Sections(2).Range.Start, doc.Sections(2).Range.Start)
+    Set relaxedScope = FieldNoteBibliographyScope(anchorS2)
+    ok = ok And (Not relaxedScope Is Nothing)
+    If Not relaxedScope Is Nothing Then
+        ok = ok And (CStr(relaxedScope("status")) = "ok")
+        ok = ok And (Not CBool(relaxedScope("strict")))
+        ok = ok And (relaxedScope("notePairs").Count = 1)
+    End If
+
+    ' Add an endnote in section 2, after the S1 insertion point. Now there are
+    ' endnotes on both sides and only an explicit ChapterBreak can decide.
+    Dim data2 As Object
+    Set data2 = FieldCreatePlaceholderNoteCitationData("test-scope-endnote-2")
+    Dim created2 As Collection
+    Set created2 = FieldCreateNoteCitationAtRange(TestDocEndRange(doc), data2, FIELD_NOTE_KIND_ENDNOTE)
+    If created2 Is Nothing Then
+        FieldRemoveNoteSafely note
+        TestFieldEndnoteScope = False
+        Exit Function
+    End If
+    Dim note2 As Object
+    Set note2 = created2("note")
+
+    Dim anchorS1 As Range
+    Set anchorS1 = doc.Range(note.Reference.End + 1, note.Reference.End + 1)
+
+    Dim strictScope As Collection
+    Set strictScope = FieldNoteBibliographyScope(anchorS1)
+    ok = ok And (Not strictScope Is Nothing)
+    If Not strictScope Is Nothing Then
+        ok = ok And (CStr(strictScope("status")) = "noChapterBreak")
+    End If
+
+    ' With a ChapterBreak at the S2 boundary the strict path resolves to the
+    ' single section before the insertion point.
+    Dim chapterField As Field
+    Set chapterField = FieldCreateRawAddinField( _
+        doc.Range(doc.Sections(2).Range.Start, doc.Sections(2).Range.Start), _
+        " ==========Banyan chapter break (Do not edit)========== ")
+    If chapterField Is Nothing Then
+        FieldRemoveNoteSafely note2
+        FieldRemoveNoteSafely note
+        TestFieldEndnoteScope = False
+        Exit Function
+    End If
+    Set strictScope = FieldNoteBibliographyScope(anchorS1)
+    If Not strictScope Is Nothing Then
+        ok = ok And (CStr(strictScope("status")) = "ok")
+        ok = ok And CBool(strictScope("strict"))
+        ok = ok And (strictScope("notePairs").Count = 1)
+        ok = ok And (CLng(strictScope("sectionIndex")) = 1)
+    Else
+        ok = False
+    End If
+
+    FieldRemoveFieldSafely chapterField
+    FieldRemoveNoteSafely note2
+    FieldRemoveNoteSafely note
+    ok = ok And (doc.Endnotes.Count = endnotesBefore)
+    ok = ok And (doc.Footnotes.Count = footnotesBefore)
+    If doc.Footnotes.Count <> footnotesBefore Then m_failure = "scope footnotes=" & CStr(doc.Footnotes.Count)
+    TestFieldEndnoteScope = ok
+    Exit Function
+
+ErrHandler:
+    m_failure = "endnote scope error " & CStr(Err.Number) & ": " & Err.Description
+    TestFieldEndnoteScope = False
+End Function
+
+
+Private Function TestFieldEndnoteStoryInsertion() As Boolean
+    On Error GoTo ErrHandler
+    If ActiveDocument Is Nothing Then Exit Function
+
+    Dim doc As Document
+    Set doc = ActiveDocument
+    Dim before As Long
+    before = doc.Endnotes.Count
+    Dim footnotesBefore As Long
+    footnotesBefore = doc.Footnotes.Count
+
+    Dim anchor As Range
+    Set anchor = TestDocEndRange(doc)
+    Dim endnote As Object
+    Set endnote = doc.Endnotes.Add(anchor)
+    If endnote Is Nothing Then Exit Function
+    endnote.Range.InsertAfter " NOTE-BODY"
+
+    Dim endRange As Range
+    Set endRange = FieldEndnoteStoryEndRange()
+    Dim ok As Boolean
+    ok = (Not endRange Is Nothing)
+    If Not endRange Is Nothing Then
+        ok = ok And (endRange.StoryType = wdEndnotesStory)
+        ok = ok And (endRange.Start >= endnote.Range.Start)
+    End If
+
+    If ok Then
+        endRange.InsertParagraphAfter
+        endRange.Collapse wdCollapseEnd
+        Dim bibField As Field
+        Set bibField = FieldCreateRawAddinField(endRange, "BANYAN_BIBLIOGRAPHY test-endnote-story-bib")
+        ok = (Not bibField Is Nothing)
+        If ok Then
+            Dim bibData As Object
+            Set bibData = New Dictionary
+            bibData("id") = "test-endnote-story-bib"
+            bibData("type") = "bibliography-title"
+            Set bibData("content") = FieldCreateRichText("ENDNOTE-STORY-BIB")
+            ok = FieldWriteData(bibField, bibData)
+            ok = ok And (FieldCollectBibliographyFieldsInRange(ActiveDocument.StoryRanges(wdEndnotesStory)).Count = 1)
+            ok = ok And FieldHasBibliographyInEndnoteStory()
+            ok = ok And FieldIsEndnoteGlobalMode()
+        End If
+    End If
+
+    FieldRemoveNoteSafely endnote
+    ok = ok And (doc.Endnotes.Count = before)
+    ok = ok And (doc.Footnotes.Count = footnotesBefore)
+    If doc.Footnotes.Count <> footnotesBefore Then m_failure = "story insertion footnotes=" & CStr(doc.Footnotes.Count)
+    TestFieldEndnoteStoryInsertion = ok
+    Exit Function
+
+ErrHandler:
+    m_failure = "endnote story insertion error " & CStr(Err.Number) & ": " & Err.Description
+    TestFieldEndnoteStoryInsertion = False
+End Function
+
+Private Function TestFieldNoteStoryBibliographyCleanup() As Boolean
+    On Error GoTo ErrHandler
+    If ActiveDocument Is Nothing Then Exit Function
+
+    Dim doc As Document
+    Set doc = ActiveDocument
+    Dim footnotesBefore As Long
+    footnotesBefore = doc.Footnotes.Count
+    Dim anchor As Range
+    Set anchor = TestDocEndRange(doc)
+    Dim footnote As Object
+    Set footnote = doc.Footnotes.Add(anchor)
+    If footnote Is Nothing Then Exit Function
+    footnote.Range.InsertAfter " FOOTNOTE-BODY"
+
+    Dim endRange As Range
+    Set endRange = footnote.Range.Duplicate
+    endRange.Collapse wdCollapseEnd
+    Dim bibField As Field
+    Set bibField = FieldCreateRawAddinField(endRange, "BANYAN_BIBLIOGRAPHY test-footnote-bib")
+    If bibField Is Nothing Then
+        FieldRemoveNoteSafely footnote
+        Exit Function
+    End If
+    Dim bibData As Object
+    Set bibData = New Dictionary
+    bibData("id") = "test-footnote-bib"
+    bibData("type") = "bibliography-title"
+    Set bibData("content") = FieldCreateRichText("FOOTNOTE-BIB")
+    FieldWriteData bibField, bibData
+
+    Dim removed As Long
+    removed = FieldDeleteBibliographyFieldsInNoteStories()
+    Dim ok As Boolean
+    ok = (removed > 0)
+    ok = ok And (FieldCollectBibliographyFieldsInNoteStoriesCount() = 0)
+
+    ' Deleting a paragraph inside the note can invalidate the captured note
+    ' object; re-read the collection for deterministic test cleanup. Put the
+    ' selection back in the main text first: Word refuses Footnote.Delete while
+    ' the selection is parked in a note story.
+    Dim mainCaret As Range
+    Set mainCaret = doc.Range(doc.Content.Start, doc.Content.Start)
+    mainCaret.Select
+    Do While doc.Footnotes.Count > footnotesBefore
+        doc.Footnotes(doc.Footnotes.Count).Delete
+    Loop
+    ok = ok And (doc.Footnotes.Count = footnotesBefore)
+    If doc.Footnotes.Count <> footnotesBefore Then m_failure = "cleanup footnotes=" & CStr(doc.Footnotes.Count)
+    TestFieldNoteStoryBibliographyCleanup = ok
+    Exit Function
+
+ErrHandler:
+    m_failure = "note-story cleanup error " & CStr(Err.Number) & ": " & Err.Description
+    TestFieldNoteStoryBibliographyCleanup = False
+End Function
+
+Private Function TestFieldNoteConversionKeepsBody() As Boolean
+    On Error GoTo ErrHandler
+    If ActiveDocument Is Nothing Then Exit Function
+
+    Dim doc As Document
+    Set doc = ActiveDocument
+    Dim anchor As Range
+    Set anchor = TestDocEndRange(doc)
+    Dim note As Object
+    Set note = doc.Footnotes.Add(anchor)
+    If note Is Nothing Then Exit Function
+    note.Range.InsertAfter "USER-PREFIX "
+
+    Dim endRange As Range
+    Set endRange = note.Range.Duplicate
+    endRange.Collapse wdCollapseEnd
+    Dim zoteroField As Field
+    Set zoteroField = FieldCreateRawAddinField(endRange, "ZOTERO_ITEM CSL_CITATION {}")
+    If zoteroField Is Nothing Then
+        FieldRemoveNoteSafely note
+        Exit Function
+    End If
+
+    Dim converted As Object
+    Set converted = FieldCreatePlaceholderNoteCitationData("test-converted-note")
+    Dim ok As Boolean
+    ok = ReplaceZoteroFieldInNote(note, zoteroField, converted, FIELD_NOTE_KIND_FOOTNOTE)
+    ok = ok And (doc.Footnotes.Count = 1)
+    If Not ok Then m_failure = "conversion footnotes=" & CStr(doc.Footnotes.Count)
+    If ok Then
+        Dim pairs As Collection
+        Set pairs = FieldCollectNoteCitationsInRange(doc.Content)
+        ok = (pairs.Count = 1)
+        If pairs.Count = 1 Then
+            ok = ok And (CStr(pairs(1)("id")) = "test-converted-note")
+            ok = ok And (CStr(pairs(1)("kind")) = FIELD_NOTE_KIND_FOOTNOTE)
+        End If
+        ok = ok And (InStr(1, note.Range.Text, "USER-PREFIX", vbBinaryCompare) > 0)
+    End If
+
+    FieldRemoveNoteSafely note
+    TestFieldNoteConversionKeepsBody = ok
+    Exit Function
+
+ErrHandler:
+    m_failure = "note conversion error " & CStr(Err.Number) & ": " & Err.Description
+    On Error Resume Next
+    FieldRemoveNoteSafely note
+    TestFieldNoteConversionKeepsBody = False
+End Function
+
+Private Function FieldCollectBibliographyFieldsInNoteStoriesCount() As Long
+    On Error Resume Next
+    Dim result As Long
+    If ActiveDocument.Footnotes.Count > 0 Then
+        result = result + FieldCollectBibliographyFieldsInRange(ActiveDocument.StoryRanges(wdFootnotesStory)).Count
+    End If
+    If ActiveDocument.Endnotes.Count > 0 Then
+        result = result + FieldCollectBibliographyFieldsInRange(ActiveDocument.StoryRanges(wdEndnotesStory)).Count
+    End If
+    FieldCollectBibliographyFieldsInNoteStoriesCount = result
+End Function
+
+
 ' --- Field test data builders (local, no backend) ---
 
 Private Function TestSource(ByVal citeId As String) As Object
@@ -1573,6 +2043,14 @@ Private Function TestSource(ByVal citeId As String) As Object
     params("page") = "12-34"
     Set source("params") = params
     Set TestSource = source
+End Function
+
+Private Function TestRichText(ByVal text As String) As Object
+    Dim content As Object
+    Set content = New Dictionary
+    content("text") = text
+    Set content("marks") = New Collection
+    Set TestRichText = content
 End Function
 
 Private Function TestMark(ByVal markType As String, _

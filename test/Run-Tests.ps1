@@ -53,6 +53,7 @@ $testModules = @(
     "testHttp",
     "testPreference",
     "testRefresh",
+    "testEndnoteScenario",
     "testField"
 )
 
@@ -121,7 +122,7 @@ try {
     Write-Output $allReports
     Write-Output ("TOTAL  PASS: {0}  FAIL: {1}" -f $totalPass, $totalFail)
 
-    $leftover = "fields: " + $doc.Fields.Count + ", footnotes: " + $doc.Footnotes.Count
+    $leftover = "fields: " + $doc.Fields.Count + ", footnotes: " + $doc.Footnotes.Count + ", endnotes: " + $doc.Endnotes.Count
     Write-Output ("Leftover in doc after tests: " + $leftover)
 
     if ($totalFail -gt 0) {

@@ -32,10 +32,24 @@ Public Sub SettingsAction()
     Dim previousEntryStyle As String
     previousTitleStyle = DictKeyString(pref, "bibliographyTitleStyle")
     previousEntryStyle = DictKeyString(pref, "bibliographyEntryStyle")
+    Dim previousNoteType As String
+    previousNoteType = DictKeyString(pref, "noteType")
 
     If dlg.EditPreference(pref) Then
         RefreshForStyleChange previousStyle, pref("style")
         ApplyBibliographyStyleChange previousTitleStyle, previousEntryStyle, pref
+
+        Dim nextNoteType As String
+        nextNoteType = DictKeyString(pref, "noteType")
+        If nextNoteType <> previousNoteType Then
+            If DictKeyString(pref("style"), "citationType") = "note-citation" Then
+                DiagnosticShowMessage T("settingsAction.dialogTitle", "Banyan Preferences"), _
+                                      T("settingsAction.noteTypeChanged", _
+                                        "The note type changed. Existing notes are not converted automatically; use Word's Convert to Endnote/Footnote command, then refresh."), _
+                                      "", _
+                                      vbInformation
+            End If
+        End If
     End If
 
     Unload dlg
@@ -91,7 +105,8 @@ Private Sub EnsureBusinessLogicI10n()
         "port", "端口", _
         "httpError", "HTTP 错误", _
         "langId", "界面语言", _
-        "applyingStyles", "正在应用书目样式…"
+        "applyingStyles", "正在应用书目样式…", _
+        "noteTypeChanged", "注释类型已切换。Banyan 不会自动转换已有注释；请在 Word 中使用“转换至尾注/转换至脚注”完成转换，然后刷新文档。"
 
     I10nRegisterTable msoLanguageIDEnglishUS, "settingsAction", _
         "dialogTitle", "Banyan Preferences", _
@@ -101,7 +116,8 @@ Private Sub EnsureBusinessLogicI10n()
         "port", "Port", _
         "httpError", "HTTP error", _
         "langId", "UI language", _
-        "applyingStyles", "Applying bibliography styles..."
+        "applyingStyles", "Applying bibliography styles...", _
+        "noteTypeChanged", "The note type changed. Banyan does not convert existing notes automatically; use Word's Convert to Endnote/Footnote command, then refresh the document."
 
     m_i18nReady = True
 End Sub
@@ -128,7 +144,13 @@ Private Sub ApplyBibliographyStyleChange(ByVal previousTitleStyle As String, _
     If titleStyle = previousTitleStyle And entryStyle = previousEntryStyle Then Exit Sub
 
     Dim targetRange As Range
-    Set targetRange = GetUpdateRange()
+    If FieldIsEndnoteGlobalMode() Then
+        On Error Resume Next
+        Set targetRange = ActiveDocument.StoryRanges(wdEndnotesStory)
+        On Error GoTo ErrHandler
+    Else
+        Set targetRange = GetUpdateRangeForSelection()
+    End If
     If targetRange Is Nothing Then Exit Sub
 
     ProgressOpen T("settingsAction.applyingStyles", "Applying bibliography styles...")

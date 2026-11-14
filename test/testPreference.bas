@@ -19,6 +19,7 @@ Public Function RunTests() As String
     report = report & TestResult("PreferenceSave round-trip", TestPrefSave()) & vbCrLf
     report = report & TestResult("style options round-trip", TestPrefStyleOptions()) & vbCrLf
     report = report & TestResult("Preference structure readable", TestPrefDisplay()) & vbCrLf
+    report = report & TestResult("note type default and round-trip", TestPrefNoteType()) & vbCrLf
     ' Informational summary (not tallied) - replaces the old MessageBox so the
     ' COM automation flow in Run-Tests.ps1 never blocks on a dialog.
     report = report & PreferenceDisplayInfo() & vbCrLf
@@ -180,6 +181,43 @@ End Function
 
 
 ' --- Helpers ---
+
+Private Function TestPrefNoteType() As Boolean
+    On Error GoTo ErrHandler
+
+    Dim original As String
+    original = PreferenceNoteType()
+
+    Dim pref As Object
+    Set pref = PreferenceGet()
+    If pref Is Nothing Then
+        Set pref = CreateFreshPreference()
+        If Not PreferenceSave(pref) Then Exit Function
+        Set pref = PreferenceGet()
+    End If
+    If pref Is Nothing Then Exit Function
+
+    pref("noteType") = "endnote"
+    If Not PreferenceSave(pref) Then Exit Function
+    Dim ok As Boolean
+    ok = (PreferenceNoteType() = "endnote")
+    ok = ok And (DictKeyString(PreferenceGetDocument(), "noteType") = "endnote")
+
+    pref("noteType") = "footnote"
+    If Not PreferenceSave(pref) Then Exit Function
+    ok = ok And (PreferenceNoteType() = "footnote")
+
+    ' Restore the original value.
+    pref("noteType") = original
+    ok = ok And PreferenceSave(pref)
+    ok = ok And (PreferenceNoteType() = original)
+
+    TestPrefNoteType = ok
+    Exit Function
+
+ErrHandler:
+    TestPrefNoteType = False
+End Function
 
 Private Function CreateFreshPreference() As Object
     ' Build a minimal valid preference for testing

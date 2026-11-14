@@ -6,7 +6,7 @@
     Opens a temporary COPY of Banyan.dotm, injects an in-memory probe that drives
     frmSettings.cmdOK_Click (the OK button handler) against a synthetic preference
     object, and fails unless the probe compiles, runs and persists BANYAN_PREF
-    with the style id.
+    with the style id and the selected note type.
 
     Why this exists: UserForm code is only compiled when its events run, so a
     broken form module (e.g. a call to an API that was deleted in a refactor)
@@ -127,6 +127,8 @@ try {
             '    Set pref("style") = style',
             '    Set m_pref = pref',
             '    Set m_style = CloneStyle(pref("style"))',
+            '    PopulateNoteTypeOptions',
+            '    cboNoteType.ListIndex = 2',
             '    cmdOK_Click',
             'End Sub'
         ) -join "`r`n"
@@ -153,11 +155,11 @@ try {
         catch { $value = 'ERROR ' + $_.Exception.Message }
 
         Write-Host ('OK-button path returned: ' + $value)
-        if ($value -match 'the-journal-of-international-studies') {
-            Write-Host 'PASS: settings dialog OK path compiles, runs and saves the preference.'
+        if ($value -match 'the-journal-of-international-studies' -and $value -match '"noteType":"endnote"') {
+            Write-Host 'PASS: settings dialog OK path compiles, runs and saves the preference (incl. note type).'
         }
         else {
-            Write-Host 'FAIL: settings dialog OK path did not persist the preference (compile or runtime error).'
+            Write-Host 'FAIL: settings dialog OK path did not persist the preference/note type (compile or runtime error).'
             $failed = $true
         }
     }

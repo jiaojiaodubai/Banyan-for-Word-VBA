@@ -1,12 +1,12 @@
 VERSION 5.00
 Begin {C62A69F0-16DC-11CE-9E98-00AA00574A4F} frmSettings 
    Caption         =   "Banyan Preferences"
-   ClientHeight    =   6104
+   ClientHeight    =   6622
    ClientLeft      =   91
    ClientTop       =   406
    ClientWidth     =   8421.001
    OleObjectBlob   =   "frmSettings.frx":0000
-   StartUpPosition =   1  'CenterOwner
+   StartUpPosition =   1  'ËùÓĞÕßÖĞĞÄ
 End
 Attribute VB_Name = "frmSettings"
 Attribute VB_GlobalNameSpace = False
@@ -36,6 +36,7 @@ End Function
 Private Sub UserForm_Initialize()
     EnsureSettingsI10n
     ApplyLabels
+    PopulateNoteTypeOptions
 End Sub
 
 Private Sub cmdFetchStyle_Click()
@@ -85,6 +86,7 @@ Private Sub cmdOK_Click()
 
     m_pref("syncItems") = CBool(chkSyncItems.Value)
     m_pref("refreshAll") = CBool(chkRefreshAll.Value)
+    m_pref("noteType") = CurrentNoteType()
     Set m_pref("style") = m_style
     m_pref("bibliographyTitleStyle") = Trim$(txtBibTitleStyle.Text)
     m_pref("bibliographyEntryStyle") = Trim$(txtBibEntryStyle.Text)
@@ -118,6 +120,10 @@ Private Sub LoadPreference()
     chkRefreshAll.Value = CBool(m_pref("refreshAll"))
     txtBibTitleStyle.Text = CStr(m_pref("bibliographyTitleStyle"))
     txtBibEntryStyle.Text = CStr(m_pref("bibliographyEntryStyle"))
+
+    PopulateNoteTypeOptions
+    SelectNoteType CurrentPreferenceNoteType()
+
     lblStatus.Caption = ""
     RenderStyle
 End Sub
@@ -126,6 +132,7 @@ Private Sub RenderStyle()
     If m_style Is Nothing Then
         txtStyleTitle.Text = ""
         txtStyleTitle.ControlTipText = SettingsText("styleUnset", "No style selected")
+        EnableNoteTypeControls False
         Exit Sub
     End If
 
@@ -140,6 +147,65 @@ Private Sub RenderStyle()
 
     txtStyleTitle.Text = title
     txtStyleTitle.ControlTipText = "id=" & stId & "; citationType=" & citationType
+    EnableNoteTypeControls (citationType = "note-citation")
+End Sub
+
+Private Sub EnableNoteTypeControls(ByVal enabled As Boolean)
+    cboNoteType.Enabled = enabled
+    lblNoteType.Enabled = enabled
+End Sub
+
+' The note type is a global preference. Selecting a value here only affects NEW
+' citations; existing notes are converted by Word itself (the action handler
+' shows a reminder when the value changed).
+Private Function CurrentPreferenceNoteType() As String
+    CurrentPreferenceNoteType = "auto"
+    If m_pref Is Nothing Then Exit Function
+
+    Dim value As String
+    On Error Resume Next
+    If m_pref.Exists("noteType") Then value = CStr(m_pref("noteType"))
+    On Error GoTo 0
+    If value = "footnote" Or value = "endnote" Then
+        CurrentPreferenceNoteType = value
+    End If
+End Function
+
+Private Function CurrentNoteType() As String
+    ' The diagnostic settings probe can call cmdOK_Click without populating the
+    ' combo box; run defensively instead of persisting ListIndex -1.
+    PopulateNoteTypeOptions
+
+    Select Case cboNoteType.ListIndex
+        Case 1
+            CurrentNoteType = "footnote"
+        Case 2
+            CurrentNoteType = "endnote"
+        Case Else
+            CurrentNoteType = CurrentPreferenceNoteType()
+            If CurrentNoteType <> "footnote" And CurrentNoteType <> "endnote" Then
+                CurrentNoteType = "auto"
+            End If
+    End Select
+End Function
+
+Private Sub PopulateNoteTypeOptions()
+    If cboNoteType.ListCount > 0 Then Exit Sub
+    cboNoteType.Clear
+    cboNoteType.AddItem SettingsText("noteTypeAuto", "Auto")
+    cboNoteType.AddItem SettingsText("noteTypeFootnote", "Footnote")
+    cboNoteType.AddItem SettingsText("noteTypeEndnote", "Endnote")
+End Sub
+
+Private Sub SelectNoteType(ByVal noteType As String)
+    Select Case noteType
+        Case "footnote"
+            cboNoteType.ListIndex = 1
+        Case "endnote"
+            cboNoteType.ListIndex = 2
+        Case Else
+            cboNoteType.ListIndex = 0
+    End Select
 End Sub
 
 Private Function CloneStyle(ByVal source As Variant) As Object
@@ -162,6 +228,7 @@ Private Sub ApplyLabels()
     fraChapter.Caption = SettingsText("section", "Section")
     chkSyncItems.Caption = SettingsText("syncItems", "Sync item metadata when refreshing citations")
     chkRefreshAll.Caption = SettingsText("refreshAll", "Refresh all chapters")
+    lblNoteType.Caption = SettingsText("noteType", "Note type")
     lblStyle.Caption = SettingsText("style", "Banyan style")
     cmdFetchStyle.Caption = SettingsText("fetchStyle", "Choose...")
     lblBibTitleStyle.Caption = SettingsText("bibTitleStyle", "Bibliography title")
@@ -181,24 +248,28 @@ Private Sub EnsureSettingsI10n()
     If m_i18nReady Then Exit Sub
 
     I10nRegisterTable msoLanguageIDSimplifiedChinese, "settingsForm", _
-        "dialogTitle",       "Banyan è®¾ç½®", _
-        "global",            "å…¨å±€è®¾ç½®", _
-        "section",           "ç« èŠ‚è®¾ç½®", _
-        "syncItems",         "åˆ·æ–°æ—¶åŒæ­¥æ¡ç›®å…ƒæ•°æ®", _
-        "refreshAll",        "åˆ·æ–°å…¨éƒ¨ç« èŠ‚ï¼ˆå¦åˆ™ä»…å½“å‰ç« èŠ‚ï¼‰", _
-        "style",             "å¼•æ³¨æ ·å¼ï¼ˆBanyan æ ·å¼ï¼‰", _
-        "styleUnset",        "æœªé€‰æ‹©æ ·å¼", _
-        "fetchStyle",        "é€‰æ‹©...", _
-        "fetchingStyle",     "è¯·æ±‚ä¸­...", _
-        "styleUpdated",      "æ ·å¼å·²æ›´æ–°ã€‚", _
-        "styleRequired",     "è¯·å…ˆé€‰æ‹© Banyan æ ·å¼ã€‚", _
-        "styleError",        "è·å–æ ·å¼å¤±è´¥ã€‚", _
-        "bibTitleStyle",     "æ–‡çŒ®åˆ—è¡¨æ ‡é¢˜ï¼ˆWord æ ·å¼ï¼‰", _
-        "bibEntryStyle",     "æ–‡çŒ®åˆ—è¡¨é¢˜å½•ï¼ˆWord æ ·å¼ï¼‰", _
-        "clear",             "æ¸…é™¤", _
-        "ok",                "ç¡®å®š", _
-        "cancel",            "å–æ¶ˆ", _
-        "saveError",         "ä¿å­˜è®¾ç½®å¤±è´¥ã€‚"
+        "dialogTitle",       "Banyan ÉèÖÃ", _
+        "global",            "È«¾ÖÉèÖÃ", _
+        "section",           "ÕÂ½ÚÉèÖÃ", _
+        "syncItems",         "Ë¢ĞÂÊ±Í¬²½ÌõÄ¿ÔªÊı¾İ", _
+        "refreshAll",        "Ë¢ĞÂÈ«²¿ÕÂ½Ú£¨·ñÔò½öµ±Ç°ÕÂ½Ú£©", _
+        "noteType",          "×¢ÊÍÀàĞÍ", _
+        "noteTypeAuto",      "×Ô¶¯", _
+        "noteTypeFootnote",  "½Å×¢", _
+        "noteTypeEndnote",   "Î²×¢", _
+        "style",             "Òı×¢ÑùÊ½£¨Banyan ÑùÊ½£©", _
+        "styleUnset",        "Î´Ñ¡ÔñÑùÊ½", _
+        "fetchStyle",        "Ñ¡Ôñ...", _
+        "fetchingStyle",     "ÇëÇóÖĞ...", _
+        "styleUpdated",      "ÑùÊ½ÒÑ¸üĞÂ¡£", _
+        "styleRequired",     "ÇëÏÈÑ¡Ôñ Banyan ÑùÊ½¡£", _
+        "styleError",        "»ñÈ¡ÑùÊ½Ê§°Ü¡£", _
+        "bibTitleStyle",     "ÎÄÏ×ÁĞ±í±êÌâ£¨Word ÑùÊ½£©", _
+        "bibEntryStyle",     "ÎÄÏ×ÁĞ±íÌâÂ¼£¨Word ÑùÊ½£©", _
+        "clear",             "Çå³ı", _
+        "ok",                "È·¶¨", _
+        "cancel",            "È¡Ïû", _
+        "saveError",         "±£´æÉèÖÃÊ§°Ü¡£"
 
     I10nRegisterTable msoLanguageIDEnglishUS, "settingsForm", _
         "dialogTitle",       "Banyan Preferences", _
@@ -206,6 +277,10 @@ Private Sub EnsureSettingsI10n()
         "section",           "Section", _
         "syncItems",         "Sync item metadata when refreshing citations", _
         "refreshAll",        "Refresh all chapters (otherwise current chapter only)", _
+        "noteType",          "Note type", _
+        "noteTypeAuto",      "Auto", _
+        "noteTypeFootnote",  "Footnote", _
+        "noteTypeEndnote",   "Endnote", _
         "style",             "Banyan style", _
         "styleUnset",        "No style selected", _
         "fetchStyle",        "Choose...", _

@@ -14,23 +14,23 @@ Option Explicit
 '   FieldParseCode(codeText, kind, id) / FieldCitationCode(id)
 '   FieldBibliographyCode(id) / FieldTextEquals(currentText, nextText)
 '   FieldCreateIntextCitationAtRange(range, data)
-'   FieldCreateNoteCitationAtRange(range, data) -> Collection {note, field}
-'   FieldRebuildNoteCitationAtRange(note, field, data) -> Collection {note, field}
-'     - the citation field is ALWAYS rebuilt fresh (FieldReplaceCitationInNote) so
-'       the result never inherits the placeholder's red; user content around the
-'       field is preserved untouched
-'     - reference unchanged (incl. empty/auto): keeps the footnote, replaces only
-'       the field in place
-'     - reference changed: recreates the footnote just after the old reference,
-'       copies the whole body via FormattedText (rich text + field structure),
-'       deletes the old footnote, then replaces the copied field fresh
+'   FieldCreateNoteCitationAtRange(range, data, [noteKind]) -> Collection {note, field, kind}
+'   FieldRebuildNoteCitationAtRange(note, field, data, [noteKind]) -> Collection {note, field, kind}
 '   FieldRenderStyledField(field, [content])
 '   FieldRenderStyledFieldWithStyle(field, styleName, [styleType], [content])
 '   FieldCollectIntextCitationFieldsInRange(range) -> [{id, field}]
-'   FieldCollectNoteCitationFootnotesInRange(range) -> [{id, note, field}]
-'   FieldMigrateIntextCitationsToNotes(range)
+'   FieldCollectNoteCitationsInRange(range) -> [{id, note, field, kind}]
+'   FieldCollectAllNoteCitations() -> [{id, note, field, kind}]
+'   FieldCollectNoteCitationFootnotesInRange(range) -> footnotes only (compat)
+'   FieldNoteKindForNewNote() / FieldNoteKindInDocument()
+'   FieldEndnoteLocation() / FieldIsEndnoteDocumentMode()
+'   FieldHasBibliographyInEndnoteStory() / FieldIsEndnoteGlobalMode()
+'   FieldNoteBibliographyScope(anchor) -> Collection or Nothing
+'   FieldCitationContext(field, data, id, [noteKind]) -> Collection (Dictionary)
+'   FieldMigrateIntextCitationsToNotes(range, [noteKind])
 '   FieldMigrateNoteCitationsToIntext(range)
-'   FieldRemoveFieldSafely(field) / FieldRemoveFootnoteSafely(footnote)
+'   FieldRemoveFieldSafely(field) / FieldRemoveNoteSafely(note)
+'   FieldDeleteBibliographyFieldsInNoteStories([kind])
 '   FieldAddBookmarkToField(field, bookmarkName)
 '   FieldNormalizeBookmarkName(rawName)
 '   FieldGetBibliographyBookmarkName(entryId)
@@ -38,6 +38,19 @@ Option Explicit
 
 Private Const FIELD_PLACEHOLDER_COLOR As String = "#ff0000"
 Private Const FIELD_RAW_PLACEHOLDER As String = "{Citation}"
+
+' Note kinds. The kind is a property of the Word story that holds the field, not
+' of Field.Data: Word's Footnotes/Endnotes collections are the single source of
+' truth, so the same field data works in both notes and after a Word conversion.
+Public Const FIELD_NOTE_KIND_FOOTNOTE As String = "footnote"
+Public Const FIELD_NOTE_KIND_ENDNOTE As String = "endnote"
+
+' WdEndnoteLocation values (the Word PIA enum): endnotes are either rendered at
+' the end of each section or at the end of the document. Document.EndnoteOptions
+' is not exposed by every Word build; callers must read
+' ActiveDocument.Content.EndnoteOptions instead.
+Private Const NOTE_ENDNOTE_LOCATION_SECTION As Long = 0
+Private Const NOTE_ENDNOTE_LOCATION_DOCUMENT As Long = 1
 
 ' Word bookmark rules enforced by FieldNormalizeBookmarkName.
 Private Const FIELD_BOOKMARK_MAX_LENGTH As Long = 40
@@ -445,13 +458,18 @@ ErrHandler:
 End Function
 
 Public Function FieldCreateNoteCitationAtRange(ByVal targetRange As Range, _
-                                               ByVal data As Object) As Collection
+                                               ByVal data As Object, _
+                                               Optional ByVal noteKind As String = "") As Collection
     On Error GoTo ErrHandler
+
+    Dim kind As String
+    kind = FieldNormalizeNoteKind(noteKind)
+    If Len(kind) = 0 Then kind = FieldNoteKindForNewNote()
 
     targetRange.Collapse wdCollapseEnd
 
-    Dim note As Footnote
-    Set note = FieldCreateNoteWithReference(targetRange, data)
+    Dim note As Object
+    Set note = FieldCreateNoteWithReference(targetRange, data, kind)
     If note Is Nothing Then Exit Function
 
     Dim noteRange As Range
@@ -468,6 +486,7 @@ Public Function FieldCreateNoteCitationAtRange(ByVal targetRange As Range, _
     Set result = New Collection
     result.Add note, "note"
     result.Add fld, "field"
+    result.Add kind, "kind"
     Set FieldCreateNoteCitationAtRange = result
     Exit Function
 
@@ -477,10 +496,11 @@ ErrHandler:
 End Function
 
 Private Function FieldCreateNoteWithReference(ByVal targetRange As Range, _
-                                              ByVal data As Object) As Footnote
-    ' Create a footnote at targetRange with the custom reference mark carried in
-    ' data("reference") (rendered as rich text + links). This is what lets the
-    ' VBA add-in support references Word itself cannot produce (e.g. "[1]").
+                                              ByVal data As Object, _
+                                              ByVal noteKind As String) As Object
+    ' Create a footnote or endnote at targetRange with the custom reference mark
+    ' carried in data("reference") (rendered as rich text + links). This is what
+    ' lets the VBA add-in support references Word itself cannot produce (e.g. "[1]").
     On Error GoTo ErrHandler
 
     Dim referenceContent As Object
@@ -488,13 +508,24 @@ Private Function FieldCreateNoteWithReference(ByVal targetRange As Range, _
     Set referenceContent = GetOptionalRichText(data, "reference")
     referenceText = FieldPlainTextFromContent(referenceContent)
 
-    Dim note As Footnote
+    Dim note As Object
+    If noteKind = FIELD_NOTE_KIND_ENDNOTE Then
+        If Len(referenceText) > 0 Then
+            Set note = ActiveDocument.Endnotes.Add(Range:=targetRange, Reference:=referenceText)
+        Else
+            Set note = ActiveDocument.Endnotes.Add(Range:=targetRange)
+        End If
+    Else
+        If Len(referenceText) > 0 Then
+            Set note = ActiveDocument.Footnotes.Add(Range:=targetRange, Reference:=referenceText)
+        Else
+            Set note = ActiveDocument.Footnotes.Add(Range:=targetRange)
+        End If
+    End If
+
     If Len(referenceText) > 0 Then
-        Set note = ActiveDocument.Footnotes.Add(Range:=targetRange, Reference:=referenceText)
         FieldApplyRichTextStylesToRange note.Reference, referenceContent
         FieldApplyRichTextLinksToRange note.Reference, referenceContent
-    Else
-        Set note = ActiveDocument.Footnotes.Add(Range:=targetRange)
     End If
 
     Set FieldCreateNoteWithReference = note
@@ -505,15 +536,18 @@ ErrHandler:
     Set FieldCreateNoteWithReference = Nothing
 End Function
 
-Public Function FieldRebuildNoteCitationAtRange(ByVal note As Footnote, _
+Public Function FieldRebuildNoteCitationAtRange(ByVal note As Object, _
                                                 ByVal fld As Field, _
-                                                ByVal data As Object) As Collection
-    ' Refresh a note citation while preserving the rich text of the footnote
-    ' body (fonts, bold, ... around the citation field).
+                                                ByVal data As Object, _
+                                                Optional ByVal noteKind As String = "") As Collection
+    ' Refresh a note citation while preserving the rich text of the note body
+    ' (fonts, bold, ... around the citation field). Works for footnotes and
+    ' endnotes: the note kind decides which Word collection is used and which
+    ' paragraph style the rendered field gets.
     '
-    ' VBA owns the custom footnote Reference (e.g. "[1]"); the reference mark
-    ' cannot be edited in place (setting note.Reference.Text corrupts the
-    ' footnote), so a CHANGED reference requires recreating the footnote.
+    ' VBA owns the custom note Reference (e.g. "[1]"); the reference mark
+    ' cannot be edited in place (setting note.Reference.Text corrupts the note),
+    ' so a CHANGED reference requires recreating the note.
     '
     ' In BOTH cases the citation field itself is REBUILT fresh (FieldReplace-
     ' CitationInNote): a reused result range would inherit the placeholder's
@@ -521,19 +555,24 @@ Public Function FieldRebuildNoteCitationAtRange(ByVal note As Footnote, _
     ' renders cleanly from data("content").
     '
     '   * Reference unchanged (including empty = Word-managed auto numbering,
-    '     which is stable across refresh): keep the footnote, replace only the
+    '     which is stable across refresh): keep the note, replace only the
     '     field in place - the surrounding user content is never touched.
-    '   * Reference changed: create the NEW footnote just AFTER the old reference
+    '   * Reference changed: create the NEW note just AFTER the old reference
     '     mark (so the two references never overlap), copy the ENTIRE body across
     '     with FormattedText (preserves formatting AND the field structure) while
-    '     both footnotes exist, then delete the old footnote - the new reference
+    '     both notes exist, then delete the old note - the new reference
     '     slides into the old position - and replace the copied field fresh.
     On Error GoTo ErrHandler
 
     If note Is Nothing Then Exit Function
     If fld Is Nothing Then Exit Function
 
-    ' --- Does the footnote reference need rebuilding? ---
+    Dim kind As String
+    kind = FieldNormalizeNoteKind(noteKind)
+    If Len(kind) = 0 Then kind = FieldNoteKindFromNote(note)
+    If Len(kind) = 0 Then kind = FIELD_NOTE_KIND_FOOTNOTE
+
+    ' --- Does the note reference need rebuilding? ---
     Dim newRefText As String
     Dim newRefContent As Object
     Set newRefContent = GetOptionalRichText(data, "reference")
@@ -550,19 +589,20 @@ Public Function FieldRebuildNoteCitationAtRange(ByVal note As Footnote, _
         If FieldContentEquals(oldData, data) And _
            FieldRichTextEquals(oldRefContent, newRefContent) Then
             ' Source and other metadata do not affect the Word result. Keep the
-            ' existing field and footnote, but persist the latest response data.
+            ' existing field and note, but persist the latest response data.
             If Not FieldWriteData(fld, data) Then Exit Function
             Dim unchangedResult As Collection
             Set unchangedResult = New Collection
             unchangedResult.Add note, "note"
             unchangedResult.Add fld, "field"
+            unchangedResult.Add kind, "kind"
             Set FieldRebuildNoteCitationAtRange = unchangedResult
             Exit Function
         End If
     End If
 
     If FieldRichTextEquals(oldRefContent, newRefContent) Then
-        ' Reference unchanged - keep the footnote, replace the field in place.
+        ' Reference unchanged - keep the note, replace the field in place.
         Dim sameField As Field
         Set sameField = FieldReplaceCitationInNote(note, fld, data)
         If sameField Is Nothing Then Exit Function
@@ -571,6 +611,7 @@ Public Function FieldRebuildNoteCitationAtRange(ByVal note As Footnote, _
         Set sameResult = New Collection
         sameResult.Add note, "note"
         sameResult.Add sameField, "field"
+        sameResult.Add kind, "kind"
         Set FieldRebuildNoteCitationAtRange = sameResult
         Exit Function
     End If
@@ -583,17 +624,17 @@ Public Function FieldRebuildNoteCitationAtRange(ByVal note As Footnote, _
     Dim insertRange As Range
     Set insertRange = ActiveDocument.Range(insertPosition, insertPosition)
 
-    Dim newNote As Footnote
-    Set newNote = FieldCreateNoteWithReference(insertRange, data)
+    Dim newNote As Object
+    Set newNote = FieldCreateNoteWithReference(insertRange, data, kind)
     If newNote Is Nothing Then Exit Function
 
-    ' Copy the whole body (rich text + field structure) into the new footnote
-    ' while both footnotes exist - FormattedText ranges are live document ranges
-    ' and must not survive the old footnote's deletion.
+    ' Copy the whole body (rich text + field structure) into the new note
+    ' while both notes exist - FormattedText ranges are live document ranges
+    ' and must not survive the old note's deletion.
     newNote.Range.FormattedText = note.Range.FormattedText
 
-    ' Remove the old footnote; the new reference settles into the old spot.
-    FieldRemoveFootnoteSafely note
+    ' Remove the old note; the new reference settles into the old spot.
+    FieldRemoveNoteSafely note
 
     ' Replace the copied field with a fresh one (clean formatting); if the copy
     ' did not preserve a field (e.g. the body was empty), insert one at the start.
@@ -618,6 +659,7 @@ Public Function FieldRebuildNoteCitationAtRange(ByVal note As Footnote, _
     Set result = New Collection
     result.Add newNote, "note"
     result.Add newField, "field"
+    result.Add kind, "kind"
     Set FieldRebuildNoteCitationAtRange = result
     Exit Function
 
@@ -626,7 +668,7 @@ ErrHandler:
     Set FieldRebuildNoteCitationAtRange = Nothing
 End Function
 
-Private Function FieldReplaceCitationInNote(ByVal note As Footnote, _
+Private Function FieldReplaceCitationInNote(ByVal note As Object, _
                                             ByVal fld As Field, _
                                             ByVal data As Object) As Field
     ' Replace the citation field in the footnote body with a FRESH ADDIN field
@@ -669,7 +711,7 @@ ErrHandler:
     Set FieldReplaceCitationInNote = Nothing
 End Function
 
-Private Function FieldFindFirstCitationInNote(ByVal note As Footnote) As Field
+Private Function FieldFindFirstCitationInNote(ByVal note As Object) As Field
     On Error GoTo ErrHandler
     Dim f As Field
     Dim kind As String
@@ -833,11 +875,24 @@ End Sub
 
 Public Sub FieldApplyNoteCitationStyle(ByVal fld As Field)
     On Error Resume Next
-    ActiveDocument.Styles(wdStyleFootnoteReference).UnhideWhenUsed = True
-    ActiveDocument.Styles(wdStyleFootnoteReference).QuickStyle = True
-    ActiveDocument.Styles(wdStyleFootnoteText).UnhideWhenUsed = True
-    ActiveDocument.Styles(wdStyleFootnoteText).QuickStyle = True
-    fld.Result.Style = wdStyleFootnoteText
+
+    Dim storyType As Long
+    storyType = fld.Result.StoryType
+
+    If storyType = wdEndnotesStory Then
+        ActiveDocument.Styles(wdStyleEndnoteReference).UnhideWhenUsed = True
+        ActiveDocument.Styles(wdStyleEndnoteReference).QuickStyle = True
+        ActiveDocument.Styles(wdStyleEndnoteText).UnhideWhenUsed = True
+        ActiveDocument.Styles(wdStyleEndnoteText).QuickStyle = True
+        fld.Result.Style = wdStyleEndnoteText
+    Else
+        ActiveDocument.Styles(wdStyleFootnoteReference).UnhideWhenUsed = True
+        ActiveDocument.Styles(wdStyleFootnoteReference).QuickStyle = True
+        ActiveDocument.Styles(wdStyleFootnoteText).UnhideWhenUsed = True
+        ActiveDocument.Styles(wdStyleFootnoteText).QuickStyle = True
+        fld.Result.Style = wdStyleFootnoteText
+    End If
+
     On Error GoTo 0
 End Sub
 
@@ -969,19 +1024,52 @@ ErrHandler:
     DiagnosticsReraiseIfDev "modField.FieldDeleteBrokenFields"
 End Sub
 
-' Note citations leave with their whole footnote, not just the field.
+' Note citations leave with their whole note, not just the field.
 Private Sub FieldDeleteBrokenNotes(ByVal notes As Collection)
     On Error GoTo ErrHandler
 
     Dim i As Long
     For i = notes.Count To 1 Step -1
-        FieldRemoveFootnoteSafely notes(i)
+        FieldRemoveNoteSafely notes(i)
     Next i
     Exit Sub
 
 ErrHandler:
     DiagnosticsReraiseIfDev "modField.FieldDeleteBrokenNotes"
 End Sub
+
+' One note -> first Banyan citation pair, or Nothing. A typed code without an
+' id makes the whole note broken: it cannot be matched to a response.
+Private Function FieldNotePairFromNote(ByVal note As Object, _
+                                       ByVal noteKind As String, _
+                                       ByVal seenIds As Object, _
+                                       ByRef broken As Collection) As Collection
+    On Error GoTo ErrHandler
+
+    Dim f As Field
+    Dim kind As String
+    Dim id As String
+    For Each f In note.Range.Fields
+        If f.Type = wdFieldAddin Then
+            If FieldParseCode(f.Code.Text, kind, id) Then
+                If kind = FIELD_KIND_CITATION Then
+                    If Len(id) = 0 Then
+                        If broken Is Nothing Then Set broken = New Collection
+                        broken.Add note
+                    Else
+                        Set FieldNotePairFromNote = MakeNoteFieldAndId(note, f, FieldUniqueCitationId(f, id, seenIds), noteKind)
+                    End If
+                    Exit Function
+                End If
+            End If
+        End If
+    Next f
+    Exit Function
+
+ErrHandler:
+    DiagnosticsReraiseIfDev "modField.FieldNotePairFromNote"
+    Set FieldNotePairFromNote = Nothing
+End Function
 
 Public Function FieldCollectIntextCitationFieldsInRange(ByVal targetRange As Range) As Collection
     Dim result As Collection
@@ -1016,7 +1104,58 @@ Public Function FieldCollectIntextCitationFieldsInRange(ByVal targetRange As Ran
     Set FieldCollectIntextCitationFieldsInRange = result
 End Function
 
+' Footnote-only compatibility wrapper. New callers should use
+' FieldCollectNoteCitationsInRange, which returns both kinds.
 Public Function FieldCollectNoteCitationFootnotesInRange(ByVal targetRange As Range) As Collection
+    Dim allPairs As Collection
+    Set allPairs = FieldCollectNoteCitationsInRange(targetRange)
+
+    Dim result As Collection
+    Set result = New Collection
+
+    Dim pair As Variant
+    For Each pair In allPairs
+        If CStr(pair("kind")) = FIELD_NOTE_KIND_FOOTNOTE Then result.Add pair
+    Next pair
+
+    Set FieldCollectNoteCitationFootnotesInRange = result
+End Function
+
+' All note-citation pairs whose REFERENCE MARK sits inside targetRange. The
+' reference position is compared instead of Range.Footnotes/Range.Endnotes so a
+' mark exactly on a range boundary is never lost, and endnotes work the same way.
+Public Function FieldCollectNoteCitationsInRange(ByVal targetRange As Range) As Collection
+    Dim result As Collection
+    Set result = New Collection
+    If targetRange Is Nothing Then
+        Set FieldCollectNoteCitationsInRange = result
+        Exit Function
+    End If
+
+    Dim seenIds As Object
+    Set seenIds = New Dictionary
+    Dim broken As Collection
+
+    Dim note As Object
+    For Each note In ActiveDocument.Footnotes
+        If FieldNoteReferenceInRange(note, targetRange) Then
+            AddNotePairFromNote result, note, FIELD_NOTE_KIND_FOOTNOTE, seenIds, broken
+        End If
+    Next note
+    For Each note In ActiveDocument.Endnotes
+        If FieldNoteReferenceInRange(note, targetRange) Then
+            AddNotePairFromNote result, note, FIELD_NOTE_KIND_ENDNOTE, seenIds, broken
+        End If
+    Next note
+
+    If Not broken Is Nothing Then FieldDeleteBrokenNotes broken
+
+    Set FieldCollectNoteCitationsInRange = result
+End Function
+
+' Every Banyan note citation in the document (both kinds), in Word's collection
+' order. Used by the document-wide endnote bibliography path.
+Public Function FieldCollectAllNoteCitations() As Collection
     Dim result As Collection
     Set result = New Collection
 
@@ -1024,39 +1163,487 @@ Public Function FieldCollectNoteCitationFootnotesInRange(ByVal targetRange As Ra
     Set seenIds = New Dictionary
     Dim broken As Collection
 
-    Dim note As Footnote
-    Dim fld As Field
-    Dim kind As String
-    Dim id As String
-    For Each note In targetRange.Footnotes
-        If note.Range.Fields.Count > 0 Then
-            Set fld = note.Range.Fields(1)
-            If Not fld Is Nothing Then
-                If fld.Type = wdFieldAddin Then
-                    If FieldParseCode(fld.Code.Text, kind, id) Then
-                        If kind = FIELD_KIND_CITATION Then
-                            If Len(id) = 0 Then
-                                If broken Is Nothing Then Set broken = New Collection
-                                broken.Add note
-                            Else
-                                result.Add MakeNoteFieldAndId(note, fld, FieldUniqueCitationId(fld, id, seenIds))
-                            End If
-                        End If
-                    End If
-                End If
-            End If
-        End If
+    Dim note As Object
+    For Each note In ActiveDocument.Footnotes
+        AddNotePairFromNote result, note, FIELD_NOTE_KIND_FOOTNOTE, seenIds, broken
+    Next note
+    For Each note In ActiveDocument.Endnotes
+        AddNotePairFromNote result, note, FIELD_NOTE_KIND_ENDNOTE, seenIds, broken
     Next note
 
     If Not broken Is Nothing Then FieldDeleteBrokenNotes broken
 
-    Set FieldCollectNoteCitationFootnotesInRange = result
+    Set FieldCollectAllNoteCitations = result
 End Function
+
+Private Sub AddNotePairFromNote(ByRef result As Collection, _
+                                ByVal note As Object, _
+                                ByVal noteKind As String, _
+                                ByVal seenIds As Object, _
+                                ByRef broken As Collection)
+    Dim pair As Collection
+    Set pair = FieldNotePairFromNote(note, noteKind, seenIds, broken)
+    If Not pair Is Nothing Then result.Add pair
+End Sub
+
+Private Function FieldNoteReferenceInRange(ByVal note As Object, ByVal targetRange As Range) As Boolean
+    On Error Resume Next
+    Dim startPos As Long
+    startPos = note.Reference.Start
+    FieldNoteReferenceInRange = (startPos >= targetRange.Start And startPos < targetRange.End)
+    On Error GoTo 0
+End Function
+
+' First Banyan note citation inside one note: {note, field, data, kind} or Nothing.
+Public Function FieldFindNoteCitationInNote(ByVal note As Object, _
+                                            Optional ByVal noteKind As String = "") As Collection
+    On Error GoTo ErrHandler
+    If note Is Nothing Then Exit Function
+
+    Dim kind As String
+    kind = FieldNormalizeNoteKind(noteKind)
+    If Len(kind) = 0 Then kind = FieldNoteKindFromNote(note)
+
+    Dim f As Field
+    Dim codeKind As String
+    Dim id As String
+    For Each f In note.Range.Fields
+        If f.Type = wdFieldAddin Then
+            If FieldParseCode(f.Code.Text, codeKind, id) Then
+                If codeKind = FIELD_KIND_CITATION Then
+                    Dim data As Object
+                    Set data = FieldReadData(f)
+                    If FieldIsNoteCitation(data) Then
+                        Dim result As Collection
+                        Set result = New Collection
+                        result.Add note, "note"
+                        result.Add f, "field"
+                        result.Add data, "data"
+                        result.Add kind, "kind"
+                        Set FieldFindNoteCitationInNote = result
+                    End If
+                    Exit Function
+                End If
+            End If
+        End If
+    Next f
+    Exit Function
+
+ErrHandler:
+    DiagnosticsReraiseIfDev "modField.FieldFindNoteCitationInNote"
+    Set FieldFindNoteCitationInNote = Nothing
+End Function
+
+
+' --- Note kind policy -------------------------------------------------------
+
+Public Function FieldNormalizeNoteKind(ByVal noteKind As String) As String
+    If noteKind = FIELD_NOTE_KIND_FOOTNOTE Or noteKind = FIELD_NOTE_KIND_ENDNOTE Then
+        FieldNormalizeNoteKind = noteKind
+    End If
+End Function
+
+Public Function FieldNoteKindFromNote(ByVal note As Object) As String
+    On Error Resume Next
+    Dim storyType As Long
+    storyType = note.Range.StoryType
+    If storyType = wdEndnotesStory Then
+        FieldNoteKindFromNote = FIELD_NOTE_KIND_ENDNOTE
+    ElseIf storyType = wdFootnotesStory Then
+        FieldNoteKindFromNote = FIELD_NOTE_KIND_FOOTNOTE
+    End If
+    On Error GoTo 0
+End Function
+
+' New citations follow the explicit preference; "auto" follows the document's
+' existing Banyan notes and falls back to a footnote (the pre-endnote default).
+Public Function FieldNoteKindForNewNote() As String
+    Dim preferred As String
+    preferred = PreferenceNoteType()
+    If preferred = FIELD_NOTE_KIND_FOOTNOTE Or preferred = FIELD_NOTE_KIND_ENDNOTE Then
+        FieldNoteKindForNewNote = preferred
+    Else
+        FieldNoteKindForNewNote = FieldNoteKindInDocument()
+    End If
+End Function
+
+Public Function FieldNoteKindInDocument() As String
+    Dim endnoteCount As Long
+    Dim footnoteCount As Long
+    endnoteCount = FieldCountNoteCitationsInCollection(ActiveDocument.Endnotes)
+    footnoteCount = FieldCountNoteCitationsInCollection(ActiveDocument.Footnotes)
+
+    If endnoteCount > 0 Then
+        FieldNoteKindInDocument = FIELD_NOTE_KIND_ENDNOTE
+    ElseIf footnoteCount > 0 Then
+        FieldNoteKindInDocument = FIELD_NOTE_KIND_FOOTNOTE
+    ElseIf ActiveDocument.Endnotes.Count > 0 And ActiveDocument.Footnotes.Count = 0 Then
+        ' A Word-side conversion may have just moved every note before the next
+        ' refresh had a chance to parse the fields.
+        FieldNoteKindInDocument = FIELD_NOTE_KIND_ENDNOTE
+    Else
+        FieldNoteKindInDocument = FIELD_NOTE_KIND_FOOTNOTE
+    End If
+End Function
+
+Private Function FieldCountNoteCitationsInCollection(ByVal notes As Object) As Long
+    On Error GoTo ErrHandler
+
+    Dim note As Object
+    Dim f As Field
+    Dim kind As String
+    Dim id As String
+    For Each note In notes
+        For Each f In note.Range.Fields
+            If f.Type = wdFieldAddin Then
+                If FieldParseCode(f.Code.Text, kind, id) Then
+                    If kind = FIELD_KIND_CITATION Then
+                        FieldCountNoteCitationsInCollection = FieldCountNoteCitationsInCollection + 1
+                        Exit For
+                    End If
+                End If
+            End If
+        Next f
+    Next note
+    Exit Function
+
+ErrHandler:
+    DiagnosticsReraiseIfDev "modField.FieldCountNoteCitationsInCollection"
+End Function
+
+' Endnote placement is document-wide. Document.EndnoteOptions is missing on some
+' Word builds, so read the object owned by the whole-document range.
+Public Function FieldEndnoteLocation() As Long
+    On Error Resume Next
+    FieldEndnoteLocation = ActiveDocument.Content.EndnoteOptions.Location
+    If Err.Number <> 0 Then
+        Err.Clear
+        FieldEndnoteLocation = NOTE_ENDNOTE_LOCATION_DOCUMENT
+    End If
+    On Error GoTo 0
+End Function
+
+Public Function FieldIsEndnoteDocumentMode() As Boolean
+    FieldIsEndnoteDocumentMode = (FieldNoteKindInDocument() = FIELD_NOTE_KIND_ENDNOTE) And _
+                                  (FieldEndnoteLocation() = NOTE_ENDNOTE_LOCATION_DOCUMENT)
+End Function
+
+' True when the endnote story already carries a Banyan bibliography block. That
+' block is the document-wide ("global") bibliography, even when endnotes are
+' rendered at section ends: the endnote story ends after the last section.
+Public Function FieldHasBibliographyInEndnoteStory() As Boolean
+    On Error GoTo ErrHandler
+
+    Dim note As Endnote
+    Dim f As Field
+    For Each note In ActiveDocument.Endnotes
+        For Each f In note.Range.Fields
+            If f.Type = wdFieldAddin Then
+                If FieldHasCodeKind(f, FIELD_KIND_BIBLIOGRAPHY) Then
+                    FieldHasBibliographyInEndnoteStory = True
+                    Exit Function
+                End If
+            End If
+        Next f
+    Next note
+    Exit Function
+
+ErrHandler:
+    DiagnosticsReraiseIfDev "modField.FieldHasBibliographyInEndnoteStory"
+End Function
+
+Public Function FieldIsEndnoteGlobalMode() As Boolean
+    If FieldNoteKindInDocument() <> FIELD_NOTE_KIND_ENDNOTE Then Exit Function
+    ' Only an endnote-story bibliography block is "global"; document-end endnotes
+    ' may keep their bibliography in the main text (same placement freedom as
+    ' section-end endnotes), so the location alone must not switch the model.
+    FieldIsEndnoteGlobalMode = FieldHasBibliographyInEndnoteStory()
+End Function
+
+Public Function FieldIsEndnoteSectionMode() As Boolean
+    FieldIsEndnoteSectionMode = (FieldNoteKindInDocument() = FIELD_NOTE_KIND_ENDNOTE) And _
+                                   Not FieldIsEndnoteGlobalMode()
+End Function
+
+
+' --- Endnote bibliography scope ---------------------------------------------
+
+' Resolve which endnotes a main-text bibliography covers.
+'
+' The decisive pre-read is [insertion point, document end]: use Word's native
+' Range.Endnotes.Count on that range (no manual traversal). Only when it is ZERO
+' can we be 100% certain the user means the endnotes BEFORE the insertion point;
+' then a ChapterBreak is optional and the normal chapter range is used (whole
+' document when the document has one chapter / no ChapterBreak), like in-text
+' citations.
+'
+' If there are endnotes after the insertion point, the side is ambiguous and the
+' STRICT ChapterBreak rule applies: the range is delimited by the surrounding
+' ChapterBreak fields; inside it exactly one Word section may carry Banyan
+' endnote citations. Missing/several candidates are reported so the user can
+' insert the missing ChapterBreak. If there is no endnote before the insertion
+' point either, this is the known no-citation invalid case.
+'
+' Returns a Collection with "status":
+'   ok               + chapterRange, sectionRange, sectionIndex, notePairs, strict
+'   noChapterBreak   the strict path is required but the document has no ChapterBreak
+'   noCitations      no endnote precedes the insertion point / resolved range
+'   ambiguousSections+ sectionCount (several sections have citations)
+Public Function FieldNoteBibliographyScope(ByVal anchor As Range) As Collection
+    On Error GoTo ErrHandler
+
+    Dim result As Collection
+    Set result = New Collection
+
+    If anchor Is Nothing Then
+        result.Add "noChapterBreak", "status"
+        Set FieldNoteBibliographyScope = result
+        Exit Function
+    End If
+
+    Dim anchorSection As Section
+    Set anchorSection = anchor.Sections(1)
+
+    Dim allPairs As Collection
+    Set allPairs = FieldCollectAllNoteCitations()
+
+    ' Section-end bibliography scope is defined by ENDNOTE references only; a
+    ' footnote in the same section must not force the strict path or appear in a
+    ' section-end bibliography block.
+    Dim pairs As Collection
+    Set pairs = New Collection
+    Dim allPair As Variant
+    For Each allPair In allPairs
+        If CStr(allPair("kind")) = FIELD_NOTE_KIND_ENDNOTE Then pairs.Add allPair
+    Next allPair
+
+    ' Pre-read [insertion point, document end] with Word's own collection API:
+    ' only when that range contains ZERO endnotes is the user's intent 100%
+    ' certain to be "the endnotes BEFORE this point". That is the relaxed case.
+    Dim tailRange As Range
+    Set tailRange = ActiveDocument.Range(anchor.Start, ActiveDocument.Content.End)
+    Dim endnotesAfter As Long
+    endnotesAfter = tailRange.Endnotes.Count
+
+    If endnotesAfter > 0 Then
+        ' There are endnotes after the insertion point; a ChapterBreak must pick
+        ' the side. If there is no endnote before it either, this is the known
+        ' "no citation in scope" invalid case (same as in-text/footnote).
+        Dim headRange As Range
+        Set headRange = ActiveDocument.Range(ActiveDocument.Content.Start, anchor.Start)
+        If headRange.Endnotes.Count = 0 Then
+            result.Add "noCitations", "status"
+            Set FieldNoteBibliographyScope = result
+            Exit Function
+        End If
+    Else
+        ' Relaxed path: no endnote after the insertion point, so a ChapterBreak
+        ' is optional. The range falls back to the normal chapter range (whole
+        ' document when the document has one chapter / no ChapterBreak), like the
+        ' in-text citation path.
+        Dim relaxedRange As Range
+        Set relaxedRange = GetUpdateRangeAtPosition(anchor.Start)
+        If relaxedRange Is Nothing Then
+            ' One chapter / no ChapterBreak: behave like the in-text citation
+            ' path, which uses the whole document as the chapter range.
+            Set relaxedRange = ActiveDocument.Content
+        End If
+
+        Dim relaxedPairs As Collection
+        Set relaxedPairs = FieldPairsInRange(pairs, relaxedRange)
+        If relaxedPairs.Count = 0 Then
+            result.Add "noCitations", "status"
+            Set FieldNoteBibliographyScope = result
+            Exit Function
+        End If
+
+        result.Add relaxedRange, "chapterRange"
+        result.Add anchorSection.Range, "sectionRange"
+        result.Add anchorSection.Index, "sectionIndex"
+        result.Add relaxedPairs, "notePairs"
+        result.Add False, "strict"
+        result.Add "ok", "status"
+        Set FieldNoteBibliographyScope = result
+        Exit Function
+    End If
+
+    ' --- Strict path: endnotes exist after the insertion point ---------------
+    Dim prevStart As Long
+    Dim nextStart As Long
+    Dim hasPrev As Boolean
+    Dim hasNext As Boolean
+    If Not GetChapterBreakBoundsAtPosition(anchor.Start, prevStart, nextStart, hasPrev, hasNext) Then
+        result.Add "noChapterBreak", "status"
+        Set FieldNoteBibliographyScope = result
+        Exit Function
+    End If
+
+    If nextStart < prevStart Then nextStart = prevStart
+    Dim chapterRange As Range
+    Set chapterRange = ActiveDocument.Range(prevStart, nextStart)
+    result.Add chapterRange, "chapterRange"
+
+    Dim pairsBySection As Object
+    Set pairsBySection = New Dictionary
+
+    Dim pair As Variant
+    For Each pair In pairs
+        Dim referenceStart As Long
+        referenceStart = pair("note").Reference.Start
+        If referenceStart >= chapterRange.Start And referenceStart < chapterRange.End Then
+            Dim sectionIndex As Long
+            sectionIndex = pair("note").Reference.Sections(1).Index
+            Dim sectionKey As String
+            sectionKey = CStr(sectionIndex)
+            Dim sectionPairs As Collection
+            If pairsBySection.Exists(sectionKey) Then
+                Set sectionPairs = pairsBySection(sectionKey)
+            Else
+                Set sectionPairs = New Collection
+                pairsBySection.Add sectionKey, sectionPairs
+            End If
+            sectionPairs.Add pair
+        End If
+    Next pair
+
+    If pairsBySection.Count = 0 Then
+        result.Add "noCitations", "status"
+        Set FieldNoteBibliographyScope = result
+        Exit Function
+    End If
+
+    If pairsBySection.Count > 1 Then
+        result.Add "ambiguousSections", "status"
+        result.Add pairsBySection.Count, "sectionCount"
+        Set FieldNoteBibliographyScope = result
+        Exit Function
+    End If
+
+    Dim onlyKey As Variant
+    Dim onlySectionIndex As Long
+    For Each onlyKey In pairsBySection.Keys
+        onlySectionIndex = CLng(onlyKey)
+    Next onlyKey
+
+    Dim onlySectionPairs As Collection
+    Set onlySectionPairs = pairsBySection(CStr(onlySectionIndex))
+    Dim onlySection As Section
+    Set onlySection = ActiveDocument.Sections(onlySectionIndex)
+
+    Dim sectionStart As Long
+    Dim sectionEnd As Long
+    sectionStart = chapterRange.Start
+    If onlySection.Range.Start > sectionStart Then sectionStart = onlySection.Range.Start
+    sectionEnd = chapterRange.End
+    If onlySection.Range.End < sectionEnd Then sectionEnd = onlySection.Range.End
+    If sectionEnd < sectionStart Then sectionEnd = sectionStart
+
+    result.Add ActiveDocument.Range(sectionStart, sectionEnd), "sectionRange"
+    result.Add onlySectionIndex, "sectionIndex"
+    result.Add onlySectionPairs, "notePairs"
+    result.Add True, "strict"
+    result.Add "ok", "status"
+    Set FieldNoteBibliographyScope = result
+    Exit Function
+
+ErrHandler:
+    DiagnosticsReraiseIfDev "modField.FieldNoteBibliographyScope"
+    Set FieldNoteBibliographyScope = Nothing
+End Function
+
+Private Function FieldPairsInRange(ByVal pairs As Collection, ByVal targetRange As Range) As Collection
+    Dim result As Collection
+    Set result = New Collection
+    If targetRange Is Nothing Then
+        Set FieldPairsInRange = result
+        Exit Function
+    End If
+
+    Dim pair As Variant
+    For Each pair In pairs
+        Dim referenceStart As Long
+        referenceStart = pair("note").Reference.Start
+        If referenceStart >= targetRange.Start And referenceStart < targetRange.End Then
+            result.Add pair
+        End If
+    Next pair
+
+    Set FieldPairsInRange = result
+End Function
+
+
+' --- Citation context -------------------------------------------------------
+
+' Build the object sent to /refresh for one citation field. Centralised so the
+' page and noteType rules cannot drift between bibliography insertion and
+' refresh: endnotes send page=0 and noteType=endnote, footnotes keep the real
+' page, and in-text citations send page=0 with no noteType. In-text page 0 is
+' the toolchain's no-page sentinel; it also avoids a per-field page lookup.
+Public Function FieldCitationContext(ByVal fld As Field, _
+                                     ByVal data As Object, _
+                                     ByVal id As String, _
+                                     Optional ByVal noteKind As String = "") As Object
+    On Error GoTo ErrHandler
+    If fld Is Nothing Or data Is Nothing Then Exit Function
+    If Not DictHasKey(data, "source") Then Exit Function
+    If Not DictIsDictionary(data("source")) Then Exit Function
+
+    Dim context As Object
+    Set context = New Dictionary
+
+    Dim source As Object
+    Set source = data("source")
+
+    Dim key As Variant
+    For Each key In source.Keys
+        DictCopyKey context, CStr(key), source, CStr(key)
+    Next key
+
+    context("id") = id
+
+    Dim kind As String
+    kind = FieldNormalizeNoteKind(noteKind)
+    If kind = FIELD_NOTE_KIND_ENDNOTE Then
+        ' Endnotes have no per-page numbering. page=0 also makes styles that
+        ' only know the footnote page heuristic fall back to continuous order.
+        context("page") = 0
+        context("noteType") = FIELD_NOTE_KIND_ENDNOTE
+    ElseIf kind = FIELD_NOTE_KIND_FOOTNOTE Then
+        context("page") = FieldPageNumberForField(fld)
+        context("noteType") = FIELD_NOTE_KIND_FOOTNOTE
+    Else
+        ' In-text citations do not use the host page; page=0 is the shared
+        ' no-page sentinel and keeps the host from reading a page per field.
+        context("page") = 0
+    End If
+
+    Set FieldCitationContext = context
+    Exit Function
+
+ErrHandler:
+    DiagnosticsReraiseIfDev "modField.FieldCitationContext"
+    Set FieldCitationContext = Nothing
+End Function
+
+Private Function FieldPageNumberForField(ByVal fld As Field) As Long
+    On Error GoTo ErrHandler
+    FieldPageNumberForField = CLng(fld.Result.Information(wdActiveEndPageNumber))
+    Exit Function
+ErrHandler:
+    DiagnosticsReraiseIfDev "modField.FieldPageNumberForField"
+    FieldPageNumberForField = 0
+End Function
+
 
 ' --- Migration helpers ---
 
-Public Sub FieldMigrateIntextCitationsToNotes(ByVal targetRange As Range)
+Public Sub FieldMigrateIntextCitationsToNotes(ByVal targetRange As Range, _
+                                              Optional ByVal noteKind As String = "")
     On Error GoTo ErrHandler
+
+    Dim kind As String
+    kind = FieldNormalizeNoteKind(noteKind)
+    If Len(kind) = 0 Then kind = FieldNoteKindForNewNote()
 
     Dim citations As Collection
     Set citations = FieldCollectIntextCitationFieldsInRange(targetRange)
@@ -1075,7 +1662,7 @@ Public Sub FieldMigrateIntextCitationsToNotes(ByVal targetRange As Range)
         ' Record the field's first position (the code range starts one character
         ' after the field's begin marker, so Code.Start - 1 is it) BEFORE the
         ' removal: removing the field deletes the CODE too, so any position inside
-        ' the field is stale afterwards and the footnote reference would land a
+        ' the field is stale afterwards and the note reference would land a
         ' whole code length to the right. A plain number is enough because the loop
         ' walks the citations BACKWARDS: migrating a later citation never moves an
         ' earlier one, and removing a field does not move its own start.
@@ -1089,7 +1676,7 @@ Public Sub FieldMigrateIntextCitationsToNotes(ByVal targetRange As Range)
 
         Dim insertRange As Range
         Set insertRange = ActiveDocument.Range(insertPosition, insertPosition)
-        FieldCreateNoteCitationAtRange insertRange, convertedData
+        FieldCreateNoteCitationAtRange insertRange, convertedData, kind
 NextCitation:
     Next i
     Exit Sub
@@ -1102,14 +1689,14 @@ Public Sub FieldMigrateNoteCitationsToIntext(ByVal targetRange As Range)
     On Error GoTo ErrHandler
 
     Dim citations As Collection
-    Set citations = FieldCollectNoteCitationFootnotesInRange(targetRange)
+    Set citations = FieldCollectNoteCitationsInRange(targetRange)
 
     Dim i As Long
     For i = citations.Count To 1 Step -1
         Dim fd As Collection
         Set fd = citations(i)
 
-        Dim note As Footnote
+        Dim note As Object
         Dim data As Object
         Set note = fd("note")
         Set data = FieldReadData(fd("field"))
@@ -1124,7 +1711,7 @@ Public Sub FieldMigrateNoteCitationsToIntext(ByVal targetRange As Range)
         Dim convertedData As Object
         Set convertedData = FieldCreatePlaceholderIntextCitationData(CStr(fd("id")), DictKeyObject(data, "source"))
 
-        FieldRemoveFootnoteSafely note
+        FieldRemoveNoteSafely note
 
         ' Removing the note can shrink the document when it is the last content,
         ' leaving the captured position out of range (error 4608). Clamp it.
@@ -1269,23 +1856,25 @@ Public Sub FieldRemoveFieldSafely(ByVal fld As Field)
 End Sub
 
 Public Sub FieldRemoveFootnoteSafely(ByVal note As Footnote)
+    FieldRemoveNoteSafely note
+End Sub
+
+Public Sub FieldRemoveNoteSafely(ByVal note As Object)
     On Error Resume Next
     If Not note Is Nothing Then note.Delete
     On Error GoTo 0
 End Sub
 
-' Put the caret back in the MAIN TEXT right after a footnote reference.
+' Put the caret back in the MAIN TEXT right after a note reference.
 '
-' Both hosts move the insertion point INTO the new footnote when the insertion point
+' Both hosts move the insertion point INTO the new note when the insertion point
 ' sits at the insertion position (the normal "insert a citation at the cursor" flow;
 ' WPS does it unconditionally, Word when the caret is at the insertion position).
-' The parked caret then breaks the next action: Footnotes.Add with a selection-derived
-' range raises "footnotes can only be added to the main body of the document", and
-' Selection.GoTo cannot escape a footnote story in Word. Selecting the end of the
-' reference mark puts the caret back into the main text in both hosts.
-'
-' Keep in sync with the WPS port: restoreMainTextAfterNote() in field.ts.
-Public Sub FieldRestoreCaretAfterNote(ByVal note As Footnote)
+' The parked caret then breaks the next action: Notes.Add with a selection-derived
+' range raises "notes can only be added to the main body of the document", and
+' Selection.GoTo cannot escape a note story in Word. Selecting the end of the
+' reference mark puts the caret back into the main text.
+Public Sub FieldRestoreCaretAfterNote(ByVal note As Object)
     On Error GoTo ErrHandler
     If note Is Nothing Then Exit Sub
 
@@ -1299,11 +1888,196 @@ ErrHandler:
     DiagnosticsReraiseIfDev "modField.FieldRestoreCaretAfterNote"
 End Sub
 
-Public Sub FieldRemoveEndnoteSafely(ByVal note As Endnote)
-    On Error Resume Next
-    If Not note Is Nothing Then note.Delete
-    On Error GoTo 0
+
+' --- Bibliography cleanup helpers ------------------------------------------
+
+Public Function FieldCollectBibliographyFieldsInRange(ByVal targetRange As Range) As Collection
+    Dim result As Collection
+    Set result = New Collection
+    If targetRange Is Nothing Then
+        Set FieldCollectBibliographyFieldsInRange = result
+        Exit Function
+    End If
+
+    Dim fld As Field
+    For Each fld In targetRange.Fields
+        If fld.Type = wdFieldAddin Then
+            If FieldHasCodeKind(fld, FIELD_KIND_BIBLIOGRAPHY) Then result.Add fld
+        End If
+    Next fld
+
+    Set FieldCollectBibliographyFieldsInRange = result
+End Function
+
+' Delete one bibliography line safely:
+'   - keep the paragraph when it carries user text, another field, the last
+'     paragraph of a story, or a section-ending paragraph mark;
+'   - otherwise delete the whole paragraph so no blank line is left behind.
+Public Sub FieldDeleteBibliographyFieldLine(ByVal fld As Field)
+    On Error GoTo ErrHandler
+    If fld Is Nothing Then Exit Sub
+
+    Dim p As Paragraph
+    Set p = fld.Result.Paragraphs(1)
+    If p Is Nothing Then
+        FieldRemoveFieldSafely fld
+        Exit Sub
+    End If
+
+    If Not FieldParagraphIsStandaloneBanyanLine(p, fld) Then
+        FieldRemoveFieldSafely fld
+        Exit Sub
+    End If
+
+    ' Word cannot delete the only/last paragraph of a story without merging it
+    ' into the previous one; leave the mark alone in that case.
+    If p.Next Is Nothing Then
+        FieldRemoveFieldSafely fld
+        Exit Sub
+    End If
+
+    If FieldParagraphEndsSection(p.Range) Then
+        FieldRemoveFieldSafely fld
+        Exit Sub
+    End If
+
+    p.Range.Delete
+    Exit Sub
+
+ErrHandler:
+    DiagnosticsReraiseIfDev "modField.FieldDeleteBibliographyFieldLine"
 End Sub
+
+Private Function FieldParagraphIsStandaloneBanyanLine(ByVal p As Paragraph, ByVal fld As Field) As Boolean
+    On Error GoTo ErrHandler
+
+    ' Multiple fields in one paragraph are never a generated bibliography line;
+    ' removing only the field is the safe action.
+    Dim paragraphFields As Fields
+    Set paragraphFields = p.Range.Fields
+    If paragraphFields.Count <> 1 Then Exit Function
+
+    Dim paragraphText As String
+    paragraphText = p.Range.Text
+    Do While Right$(paragraphText, 1) = vbCr Or Right$(paragraphText, 1) = vbLf
+        paragraphText = Left$(paragraphText, Len(paragraphText) - 1)
+    Loop
+
+    Dim resultText As String
+    resultText = fld.Result.Text
+
+    FieldParagraphIsStandaloneBanyanLine = FieldTextEquals(paragraphText, resultText)
+    Exit Function
+
+ErrHandler:
+    DiagnosticsReraiseIfDev "modField.FieldParagraphIsStandaloneBanyanLine"
+    FieldParagraphIsStandaloneBanyanLine = False
+End Function
+
+' True when deleting this paragraph would remove a section break. The section
+' break is carried by the last paragraph mark of a section.
+Private Function FieldParagraphEndsSection(ByVal paragraphRange As Range) As Boolean
+    On Error Resume Next
+    Dim sectionEnd As Long
+    sectionEnd = paragraphRange.Sections(1).Range.End
+    If Err.Number <> 0 Then
+        Err.Clear
+        FieldParagraphEndsSection = False
+        On Error GoTo 0
+        Exit Function
+    End If
+    FieldParagraphEndsSection = (paragraphRange.End >= sectionEnd)
+    On Error GoTo 0
+End Function
+
+' Delete every Banyan bibliography line in a range; returns the number removed.
+Public Function FieldDeleteBibliographyFieldsInRange(ByVal targetRange As Range) As Long
+    On Error GoTo ErrHandler
+    If targetRange Is Nothing Then Exit Function
+
+    Dim removed As Long
+    Dim guard As Long
+    Dim fields As Collection
+    Do
+        Set fields = FieldCollectBibliographyFieldsInRange(targetRange)
+        If fields.Count = 0 Then Exit Do
+        FieldDeleteBibliographyFieldLine fields(fields.Count)
+        removed = removed + 1
+        guard = guard + 1
+        If guard > 1000 Then Exit Do
+    Loop
+
+    FieldDeleteBibliographyFieldsInRange = removed
+    Exit Function
+
+ErrHandler:
+    DiagnosticsReraiseIfDev "modField.FieldDeleteBibliographyFieldsInRange"
+    FieldDeleteBibliographyFieldsInRange = removed
+End Function
+
+' Delete Banyan bibliography lines inside footnotes/endnotes. Used when a Word
+' footnote<->endnote conversion drags a bibliography into a note story: a
+' bibliography is never valid there unless it is the endnote-area global block.
+Public Function FieldDeleteBibliographyFieldsInNoteStories(Optional ByVal noteKind As String = "") As Long
+    On Error GoTo ErrHandler
+
+    Dim removed As Long
+    Dim kind As String
+    kind = FieldNormalizeNoteKind(noteKind)
+
+    If kind = "" Or kind = FIELD_NOTE_KIND_ENDNOTE Then
+        removed = removed + FieldDeleteBibliographyFieldsInNoteCollection(ActiveDocument.Endnotes)
+    End If
+    If kind = "" Or kind = FIELD_NOTE_KIND_FOOTNOTE Then
+        removed = removed + FieldDeleteBibliographyFieldsInNoteCollection(ActiveDocument.Footnotes)
+    End If
+
+    FieldDeleteBibliographyFieldsInNoteStories = removed
+    Exit Function
+
+ErrHandler:
+    DiagnosticsReraiseIfDev "modField.FieldDeleteBibliographyFieldsInNoteStories"
+    FieldDeleteBibliographyFieldsInNoteStories = removed
+End Function
+
+Private Function FieldDeleteBibliographyFieldsInNoteCollection(ByVal notes As Object) As Long
+    On Error GoTo ErrHandler
+
+    Dim removed As Long
+    Dim i As Long
+    For i = notes.Count To 1 Step -1
+        removed = removed + FieldDeleteBibliographyFieldsInRange(notes(i).Range)
+    Next i
+
+    FieldDeleteBibliographyFieldsInNoteCollection = removed
+    Exit Function
+
+ErrHandler:
+    DiagnosticsReraiseIfDev "modField.FieldDeleteBibliographyFieldsInNoteCollection"
+    FieldDeleteBibliographyFieldsInNoteCollection = removed
+End Function
+
+' Collapsed range at the end of the endnote story: after the last endnote, still
+' inside the endnote story (Word renders a bibliography inserted here after all
+' endnotes, as part of the last note).
+Public Function FieldEndnoteStoryEndRange() As Range
+    On Error GoTo ErrHandler
+    If ActiveDocument.Endnotes.Count = 0 Then Exit Function
+
+    Dim storyRange As Range
+    Set storyRange = ActiveDocument.StoryRanges(wdEndnotesStory)
+    If storyRange Is Nothing Then Exit Function
+
+    Set storyRange = storyRange.Duplicate
+    storyRange.Collapse wdCollapseEnd
+    Set FieldEndnoteStoryEndRange = storyRange
+    Exit Function
+
+ErrHandler:
+    DiagnosticsReraiseIfDev "modField.FieldEndnoteStoryEndRange"
+    Set FieldEndnoteStoryEndRange = Nothing
+End Function
+
 
 ' Word bookmark naming rules - authoritative sources:
 '   - Office.js Word.BookmarkCollection.add
@@ -1673,12 +2447,16 @@ Private Function MakeFieldAndId(ByVal fld As Field, ByVal id As String) As Colle
     Set MakeFieldAndId = result
 End Function
 
-Private Function MakeNoteFieldAndId(ByVal note As Footnote, ByVal fld As Field, ByVal id As String) As Collection
+Private Function MakeNoteFieldAndId(ByVal note As Object, _
+                                    ByVal fld As Field, _
+                                    ByVal id As String, _
+                                    Optional ByVal noteKind As String = "") As Collection
     Dim result As Collection
     Set result = New Collection
     result.Add id, "id"
     result.Add note, "note"
     result.Add fld, "field"
+    result.Add FieldNormalizeNoteKind(noteKind), "kind"
     Set MakeNoteFieldAndId = result
 End Function
 

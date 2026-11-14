@@ -58,7 +58,7 @@ End-user notes:
 | Refresh | Re-render citations and bibliography from the backend. |
 | Convert Zotero Fields | Convert Zotero ADDIN fields to Banyan fields. |
 | Finalize | Backup, refresh, unlink citations/bibliography, and remove ChapterBreak fields. |
-| Preferences | Open the settings form (citation style, fonts, and other options). |
+| Preferences | Open the settings form (citation style, note type, fonts, and other options). |
 
 Live features require Zotero with the Banyan plugin running.
 

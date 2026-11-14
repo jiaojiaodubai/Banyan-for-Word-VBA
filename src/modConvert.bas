@@ -47,7 +47,7 @@ Public Sub ConvertAction()
     ProgressOpen CText("progressReason", "Converting Zotero fields...")
 
     If noteType = ZOTERO_NOTE_ENDNOTE Then
-        ConvertEndnoteCitationsToIntext
+        ConvertEndnoteCitations
     ElseIf noteType = ZOTERO_NOTE_FOOTNOTE Then
         ConvertNoteCitations
     Else
@@ -128,7 +128,7 @@ NextTarget:
     ConvertIntextCitations = True
 End Function
 
-Private Function ConvertEndnoteCitationsToIntext() As Boolean
+Private Function ConvertEndnoteCitations() As Boolean
     Dim targets As Collection
     Set targets = CollectZoteroEndnoteFields()
     If targets.Count = 0 Then
@@ -138,7 +138,7 @@ Private Function ConvertEndnoteCitationsToIntext() As Boolean
     End If
 
     Dim response As Object
-    Set response = RequestConvert("intext-citation", targets)
+    Set response = RequestConvert("note-citation", targets)
     If response Is Nothing Then Exit Function
 
     Dim convertedCount As Long
@@ -148,14 +148,12 @@ Private Function ConvertEndnoteCitationsToIntext() As Boolean
         Set target = targets(i)
 
         Dim converted As Object
-        Set converted = GetConvertedIntextCitation(response, CStr(target("fieldId")))
+        Set converted = GetConvertedNoteCitation(response, CStr(target("fieldId")))
         If converted Is Nothing Then GoTo NextTarget
 
-        Dim insertRange As Range
-        Set insertRange = CreateCollapsedRange(CLng(target("note").Reference.Start))
-        FieldRemoveEndnoteSafely target("note")
-        FieldCreateIntextCitationAtRange insertRange, converted
-        convertedCount = convertedCount + 1
+        If ReplaceZoteroFieldInNote(target("note"), target("field"), converted, FIELD_NOTE_KIND_ENDNOTE) Then
+            convertedCount = convertedCount + 1
+        End If
 
 NextTarget:
     Next i
@@ -166,7 +164,8 @@ NextTarget:
         Exit Function
     End If
 
-    ConvertEndnoteCitationsToIntext = True
+    RememberNoteType FIELD_NOTE_KIND_ENDNOTE
+    ConvertEndnoteCitations = True
 End Function
 
 Private Function ConvertNoteCitations() As Boolean
@@ -192,11 +191,9 @@ Private Function ConvertNoteCitations() As Boolean
         Set converted = GetConvertedNoteCitation(response, CStr(target("fieldId")))
         If converted Is Nothing Then GoTo NextTarget
 
-        Dim insertRange As Range
-        Set insertRange = CreateCollapsedRange(CLng(target("note").Reference.Start))
-        FieldRemoveFootnoteSafely target("note")
-        FieldCreateNoteCitationAtRange insertRange, converted
-        convertedCount = convertedCount + 1
+        If ReplaceZoteroFieldInNote(target("note"), target("field"), converted, FIELD_NOTE_KIND_FOOTNOTE) Then
+            convertedCount = convertedCount + 1
+        End If
 
 NextTarget:
     Next i
@@ -207,8 +204,60 @@ NextTarget:
         Exit Function
     End If
 
+    RememberNoteType FIELD_NOTE_KIND_FOOTNOTE
     ConvertNoteCitations = True
 End Function
+
+' Replace ONLY the Zotero citation field inside a note. The note body (user text,
+' other fields) is preserved; the note itself is never deleted and recreated.
+Public Function ReplaceZoteroFieldInNote(ByVal note As Object, _
+                                          ByVal zoteroField As Field, _
+                                          ByVal converted As Object, _
+                                          ByVal noteKind As String) As Boolean
+    On Error GoTo ErrHandler
+    If note Is Nothing Or zoteroField Is Nothing Then Exit Function
+    If Not FieldIsNoteCitation(converted) Then Exit Function
+
+    ' Live anchor before the field: it follows the text when the field is removed.
+    Dim anchor As Range
+    Set anchor = note.Range.Duplicate
+    anchor.End = zoteroField.Result.Start
+
+    FieldRemoveFieldSafely zoteroField
+
+    Dim insertRange As Range
+    Set insertRange = anchor.Duplicate
+    insertRange.Collapse wdCollapseEnd
+
+    Dim fld As Field
+    Set fld = FieldCreateRawAddinField(insertRange, FieldCitationCode(DictKeyString(converted, "id")))
+    If fld Is Nothing Then Exit Function
+    If Not FieldWriteData(fld, converted) Then Exit Function
+    FieldRenderStyledFieldWithData fld, converted, DictKeyObject(converted, "content")
+    ReplaceZoteroFieldInNote = True
+    Exit Function
+
+ErrHandler:
+    DiagnosticsReraiseIfDev "modConvert.ReplaceZoteroFieldInNote"
+    ReplaceZoteroFieldInNote = False
+End Function
+
+' Remember the note kind for future inserts, but do not create a preference just
+' for the conversion (that would need the style GUI). Auto-detection covers the
+' no-preference case.
+Private Sub RememberNoteType(ByVal noteType As String)
+    On Error GoTo ErrHandler
+
+    Dim pref As Object
+    Set pref = PreferenceGet()
+    If pref Is Nothing Then Exit Sub
+    pref("noteType") = noteType
+    PreferenceSave pref
+    Exit Sub
+
+ErrHandler:
+    DiagnosticsReraiseIfDev "modConvert.RememberNoteType"
+End Sub
 
 
 ' --- Backend ---
