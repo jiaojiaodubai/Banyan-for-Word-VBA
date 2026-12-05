@@ -381,9 +381,19 @@ End Sub
 ' --- Refresh hook ---
 
 Private Sub RefreshAfterCitation(ByVal pref As Object)
-    On Error Resume Next
-    RefreshAction
-    On Error GoTo 0
+    On Error GoTo ErrHandler
+    Dim result As Object
+    Set result = RefreshSilent(True, ActiveDocument.Content)
+    If result Is Nothing Then Exit Sub
+    If DictKeyBool(result, "ok") Or DictKeyBool(result, "cancelled") Then Exit Sub
+    If modTest.IsDevMode() Then Exit Sub
+    DiagnosticShowMessage CText("dialogTitle", "Banyan Citation"), _
+                          CText("refreshFailedAfterInsert", "The citation was inserted, but refreshing it failed. You can retry with Refresh later."), _
+                          DictKeyString(result, "message"), vbExclamation
+    Exit Sub
+
+ErrHandler:
+    DiagnosticsReraiseIfDev "modCitation.RefreshAfterCitation"
 End Sub
 
 Private Sub RepaintCitationPlaceholder()
@@ -405,6 +415,7 @@ Private Sub EnsureCitationI10n()
         "notBanyanIntextCitation", "请选择 Banyan 创建的引注。", _
         "notBanyanNoteCitation", "请选择 Banyan 创建的脚注引用。", _
         "noStyle", "请先在设置中选择引用样式。", _
+        "refreshFailedAfterInsert", "引注已插入，但刷新未完成。可稍后手动刷新。", _
         "error", "操作引注时发生错误：{message}", _
         "progressReason", "正在处理引注..."
 
@@ -414,6 +425,7 @@ Private Sub EnsureCitationI10n()
         "notBanyanIntextCitation", "Please select a Banyan created citation.", _
         "notBanyanNoteCitation", "Please select a Banyan created note citation.", _
         "noStyle", "Please set citation style in Preferences first.", _
+        "refreshFailedAfterInsert", "The citation was inserted, but refreshing it failed. You can retry with Refresh later.", _
         "error", "An error occurred while handling the citation: {message}", _
         "progressReason", "Processing citation..."
 

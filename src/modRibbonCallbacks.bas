@@ -63,8 +63,8 @@ Public Sub OnGetVisible(control As IRibbonControl, ByRef returnedVal)
             ' Visible only in dev mode (modTest.IsDevMode)
             returnedVal = IsDevMode()
         Case "btnCitationPane"
-            ' VBA is lacking a proper task pane API, so this button is hidden.
-            returnedVal = false
+            ' Legacy id from an older Word template; hidden.
+            returnedVal = False
         Case Else
             returnedVal = True
     End Select
@@ -80,6 +80,7 @@ Public Sub OnAction(control As IRibbonControl)
         Case "btnCitation":       CitationAction
         Case "btnChapterBreak":   InsertChapterBreakFromPreference
         Case "btnBibliography":   BibliographyAction
+        Case "btnDocumentItems":  DocumentItemsAction
         Case "btnCitationPane":   Exit Sub
         Case "btnRefresh":        RefreshAction
         Case "btnConvert":        ConvertAction
@@ -103,7 +104,7 @@ Private Sub EnsureRibbonI10n()
         "btnCitation",       "插入/编辑引注", _
         "btnChapterBreak",   "插入分隔符", _
         "btnBibliography",   "插入/编辑书目", _
-        "btnCitationPane",   "打开引注窗格", _
+        "btnDocumentItems",  "文档条目检查", _
         "btnRefresh",        "刷新", _
         "btnConvert",        "转换 Zotero 域", _
         "btnUnlink",         "定稿", _
@@ -115,7 +116,7 @@ Private Sub EnsureRibbonI10n()
         "btnCitation",       "Insert/Edit Citation", _
         "btnChapterBreak",   "Insert Break", _
         "btnBibliography",   "Insert/Edit Bibliography", _
-        "btnCitationPane",   "Open Citation Pane", _
+        "btnDocumentItems",  "Check Document Items", _
         "btnRefresh",        "Refresh", _
         "btnConvert",        "Convert Zotero Fields", _
         "btnUnlink",         "Finalize", _

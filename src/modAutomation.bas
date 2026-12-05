@@ -505,6 +505,8 @@ End Function
 ' while using RefreshSilent so no error dialog can block an unattended run.
 Public Function AutomationRefresh() As Boolean
     On Error GoTo ErrHandler
+    ' Never expose the previous run's report when this run throws early.
+    Set m_lastRefreshResult = Nothing
     Set m_lastRefreshResult = RefreshSilent(True, ActiveDocument.Content)
     If m_lastRefreshResult Is Nothing Then Exit Function
     AutomationRefresh = DictKeyBool(m_lastRefreshResult, "ok")

@@ -90,6 +90,7 @@ $moduleFiles = @(
     "src\modCitation.bas",
     "src\modBibliography.bas",
     "src\modRefresh.bas",
+    "src\modDocumentItems.bas",
     "src\modConvert.bas",
     "src\modFinalize.bas",
     "src\frmSettings.frm",
