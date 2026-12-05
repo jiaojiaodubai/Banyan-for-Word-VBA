@@ -6,7 +6,6 @@
                     <button id="btnCitation"     getLabel="OnGetLabel" onAction="OnAction" image="format-quote-open"    getVisible="OnGetVisible" size="large"/>
                     <button id="btnChapterBreak" getLabel="OnGetLabel" onAction="OnAction" image="format-page-break"    getVisible="OnGetVisible" size="large"/>
                     <button id="btnBibliography" getLabel="OnGetLabel" onAction="OnAction" image="format-list-numbered" getVisible="OnGetVisible" size="large"/>
-                    <button id="btnCitationPane" getLabel="OnGetLabel" onAction="OnAction" image="dock-right"           getVisible="OnGetVisible" size="large"/>
                     <button id="btnRefresh"      getLabel="OnGetLabel" onAction="OnAction" image="autorenew"            getVisible="OnGetVisible" size="large"/>
                     <button id="btnConvert"      getLabel="OnGetLabel" onAction="OnAction" image="code-json"            getVisible="OnGetVisible" size="large"/>
                     <button id="btnUnlink"       getLabel="OnGetLabel" onAction="OnAction" image="link-variant-off"     getVisible="OnGetVisible" size="large"/>
@@ -17,3 +16,4 @@
         </tabs>
     </ribbon>
 </customUI>
+

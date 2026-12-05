@@ -29,6 +29,10 @@ Public Function RunTests() As String
     report = report & TestResult("bibliography diff in endnote story", TestEndnoteStoryBibliography()) & vbCrLf
     m_failure = ""
     report = report & TestResult("refresh failure dialog gating", TestRefreshDialogGating()) & vbCrLf
+    m_failure = ""
+    report = report & TestResult("refresh dialog gating decision table", TestRefreshDialogGatingFor()) & vbCrLf
+    m_failure = ""
+    report = report & TestResult("refresh error envelope parsing", TestRefreshErrorResponseParsing()) & vbCrLf
     RunTests = report
 End Function
 
@@ -52,6 +56,42 @@ Private Function TestRefreshDialogGating() As Boolean
     ok = ok And Not RefreshShouldShowFailureDialog(result)
 
     TestRefreshDialogGating = ok
+End Function
+
+Private Function TestRefreshDialogGatingFor() As Boolean
+    Dim result As Object
+    Set result = New Dictionary
+    result("ok") = False
+    result("cancelled") = False
+    Dim ok As Boolean
+    ok = RefreshShouldShowFailureDialogFor(result, False)
+    ok = ok And Not RefreshShouldShowFailureDialogFor(result, True)
+    result("cancelled") = True
+    ok = ok And Not RefreshShouldShowFailureDialogFor(result, False)
+    result("cancelled") = False
+    result("ok") = True
+    ok = ok And Not RefreshShouldShowFailureDialogFor(result, False)
+    TestRefreshDialogGatingFor = ok
+End Function
+
+Private Function TestRefreshErrorResponseParsing() As Boolean
+    Dim parsed As Object
+    Set parsed = RefreshParseErrorResponse("{""ok"":false,""error"":{""code"":""http_409"",""message"":""busy""}}")
+    Dim ok As Boolean
+    ok = Not parsed Is Nothing
+    If ok Then
+        ok = (DictKeyString(parsed, "code") = "http_409")
+        ok = ok And (DictKeyString(parsed, "message") = "busy")
+    End If
+    ok = ok And RefreshParseErrorResponse("not-json") Is Nothing
+    ok = ok And RefreshParseErrorResponse("{""ok"":true,""data"":{}}") Is Nothing
+    Dim styleError As Object
+    Set styleError = RefreshParseErrorResponse("{""ok"":false,""error"":{""code"":""style_not_found"",""message"":""missing""}}")
+    ok = ok And Not styleError Is Nothing
+    If Not styleError Is Nothing Then
+        ok = ok And (DictKeyString(styleError, "code") = "style_not_found")
+    End If
+    TestRefreshErrorResponseParsing = ok
 End Function
 
 

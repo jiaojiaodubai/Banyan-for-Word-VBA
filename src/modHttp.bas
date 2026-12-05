@@ -44,6 +44,7 @@ Private m_lastError As String
 Private m_lastTransportError As Boolean
 Private m_lastErrorCode As Long
 Private m_lastErrorStatus As Long
+Private m_lastErrorBody As String
 Private m_activePort As String
 
 
@@ -63,9 +64,10 @@ End Function
 
 Public Function HttpPost(ByVal url As String, _
                          Optional ByVal body As String = "", _
-                         Optional ByVal headers As Variant) As String
+                         Optional ByVal headers As Variant, _
+                         Optional ByVal timeoutMs As Long = 0) As String
     HttpResetLastError
-    HttpPost = HttpPostOnce(url, body, headers)
+    HttpPost = HttpPostOnce(url, body, headers, timeoutMs)
 
     If m_lastTransportError Then
         ' Retry only when the failure was a connection-class error. A receive
@@ -77,15 +79,17 @@ Public Function HttpPost(ByVal url As String, _
             Dim firstError As String
             Dim firstCode As Long
             Dim firstStatus As Long
+            Dim firstBody As String
             firstError = m_lastError
             firstCode = m_lastErrorCode
             firstStatus = m_lastErrorStatus
+            firstBody = m_lastErrorBody
 
             Dim retryUrl As String
             retryUrl = AlternatePortUrl(url)
             If Len(retryUrl) > 0 Then
                 HttpResetLastError
-                HttpPost = HttpPostOnce(retryUrl, body, headers)
+                HttpPost = HttpPostOnce(retryUrl, body, headers, timeoutMs)
                 If m_lastTransportError Then
                     ' Keep the first attempt visible: the retry's connection
                     ' error is not the whole story.
@@ -93,6 +97,7 @@ Public Function HttpPost(ByVal url As String, _
                                   vbCrLf & "Retry (" & retryUrl & "):" & vbCrLf & m_lastError
                     m_lastErrorCode = firstCode
                     m_lastErrorStatus = firstStatus
+                    m_lastErrorBody = firstBody
                 Else
                     RememberPort retryUrl
                 End If
@@ -105,11 +110,12 @@ End Function
 
 Private Function HttpPostOnce(ByVal url As String, _
                               ByVal body As String, _
-                              ByVal headers As Variant) As String
+                              ByVal headers As Variant, _
+                              Optional ByVal timeoutMs As Long = 0) As String
     If IsMac() Then
         HttpPostOnce = HttpPostMac(url, body, headers)
     Else
-        HttpPostOnce = HttpPostWin(url, body, headers)
+        HttpPostOnce = HttpPostWin(url, body, headers, timeoutMs)
     End If
 End Function
 
@@ -130,9 +136,11 @@ Public Function HttpGet(ByVal url As String, Optional ByVal headers As Variant) 
             Dim firstError As String
             Dim firstCode As Long
             Dim firstStatus As Long
+            Dim firstBody As String
             firstError = m_lastError
             firstCode = m_lastErrorCode
             firstStatus = m_lastErrorStatus
+            firstBody = m_lastErrorBody
 
             Dim retryUrl As String
             retryUrl = AlternatePortUrl(url)
@@ -144,6 +152,7 @@ Public Function HttpGet(ByVal url As String, Optional ByVal headers As Variant) 
                                   vbCrLf & "Retry (" & retryUrl & "):" & vbCrLf & m_lastError
                     m_lastErrorCode = firstCode
                     m_lastErrorStatus = firstStatus
+                    m_lastErrorBody = firstBody
                 Else
                     RememberPort retryUrl
                 End If
@@ -167,13 +176,14 @@ End Function
 
 Private Function HttpPostWin(ByVal url As String, _
                               ByVal body As String, _
-                              ByVal headers As Variant) As String
+                              ByVal headers As Variant, _
+                              Optional ByVal timeoutMs As Long = 0) As String
     On Error GoTo ErrHandler
 
     Dim http As Object
     Set http = CreateObject("MSXML2.ServerXMLHTTP.6.0")
 
-    http.setTimeouts HTTP_RESOLVE_TIMEOUT_MS, HTTP_CONNECT_TIMEOUT_MS, HTTP_SEND_TIMEOUT_MS, HTTP_RECEIVE_TIMEOUT_MS
+    http.setTimeouts HTTP_RESOLVE_TIMEOUT_MS, HTTP_CONNECT_TIMEOUT_MS, HTTP_SEND_TIMEOUT_MS, IIf(timeoutMs > 0, timeoutMs, HTTP_RECEIVE_TIMEOUT_MS)
     http.Open "POST", CleanUrl(url), False
 
     ' Default headers
@@ -187,6 +197,7 @@ Private Function HttpPostWin(ByVal url As String, _
 
     If http.status < 200 Or http.status >= 300 Then
         m_lastErrorStatus = CLng(http.status)
+        m_lastErrorBody = CStr(http.responseText)
         m_lastError = HttpStatusText("POST", CleanUrl(url), CLng(http.status), CStr(http.statusText), CStr(http.responseText))
         HttpPostWin = ""
         Set http = Nothing
@@ -199,18 +210,20 @@ Private Function HttpPostWin(ByVal url As String, _
 ErrHandler:
     m_lastTransportError = True
     m_lastErrorCode = Err.Number
+    m_lastErrorBody = ""
     m_lastError = HttpErrorText("POST", url, Err.Number, Err.Source, Err.Description)
     HttpPostWin = ""
 End Function
 
 
-Private Function HttpGetWin(ByVal url As String, ByVal headers As Variant) As String
+Private Function HttpGetWin(ByVal url As String, ByVal headers As Variant, _
+                             Optional ByVal timeoutMs As Long = 0) As String
     On Error GoTo ErrHandler
 
     Dim http As Object
     Set http = CreateObject("MSXML2.ServerXMLHTTP.6.0")
 
-    http.setTimeouts HTTP_RESOLVE_TIMEOUT_MS, HTTP_CONNECT_TIMEOUT_MS, HTTP_SEND_TIMEOUT_MS, HTTP_RECEIVE_TIMEOUT_MS
+    http.setTimeouts HTTP_RESOLVE_TIMEOUT_MS, HTTP_CONNECT_TIMEOUT_MS, HTTP_SEND_TIMEOUT_MS, IIf(timeoutMs > 0, timeoutMs, HTTP_RECEIVE_TIMEOUT_MS)
 
     http.Open "GET", CleanUrl(url), False
 
@@ -224,6 +237,7 @@ Private Function HttpGetWin(ByVal url As String, ByVal headers As Variant) As St
 
     If http.status < 200 Or http.status >= 300 Then
         m_lastErrorStatus = CLng(http.status)
+        m_lastErrorBody = CStr(http.responseText)
         m_lastError = HttpStatusText("GET", CleanUrl(url), CLng(http.status), CStr(http.statusText), CStr(http.responseText))
         HttpGetWin = ""
         Set http = Nothing
@@ -236,6 +250,7 @@ Private Function HttpGetWin(ByVal url As String, ByVal headers As Variant) As St
 ErrHandler:
     m_lastTransportError = True
     m_lastErrorCode = Err.Number
+    m_lastErrorBody = ""
     m_lastError = HttpErrorText("GET", url, Err.Number, Err.Source, Err.Description)
     HttpGetWin = ""
 End Function
@@ -551,6 +566,13 @@ Public Function HttpGetLastErrorStatus() As Long
     HttpGetLastErrorStatus = m_lastErrorStatus
 End Function
 
+' --- HttpGetLastErrorBody - Response body of a non-2xx answer. ---
+' Empty for transport errors; used by callers that need the machine-readable
+' error envelope (for example refresh's http_409/style_not_found codes).
+Public Function HttpGetLastErrorBody() As String
+    HttpGetLastErrorBody = m_lastErrorBody
+End Function
+
 ' --- HttpGetLastErrorKind - Coarse diagnostic class for the last failure. ---
 ' "http"      - the server answered with a non-2xx status
 ' "timeout"   - receive/connect timeout (no retry, budget consumed)
@@ -598,6 +620,7 @@ Private Sub HttpResetLastError()
     m_lastTransportError = False
     m_lastErrorCode = 0
     m_lastErrorStatus = 0
+    m_lastErrorBody = ""
 End Sub
 
 

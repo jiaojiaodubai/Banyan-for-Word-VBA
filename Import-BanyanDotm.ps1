@@ -104,7 +104,8 @@ $moduleFiles = @(
 
 $removedModuleNames = @(
     "modRichText",
-    "modConfig"
+    "modConfig",
+    "modDocumentItems"
 )
 
 function Get-ModuleName([string]$RelativePath) {

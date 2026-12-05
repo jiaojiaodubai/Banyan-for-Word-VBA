@@ -37,6 +37,12 @@ Public Sub RefreshAction()
 
     If RefreshShouldShowFailureDialog(result) Then
         RefreshShowFailureDialog result
+    ElseIf DictKeyBool(result, "ok") Then
+        Dim warningCount As Long
+        warningCount = DictKeyLong(result, "warningCount", 0)
+        If warningCount > 0 Then
+            Application.StatusBar = CStr(warningCount) & RText("msgWarningsStatusSuffix", " inaccessible item(s); the refresh used the cached item data.")
+        End If
     End If
 End Sub
 
@@ -129,15 +135,7 @@ CleanUp:
     RestoreRefreshSelection originalRange
     If batchStarted Then FieldEndBatchUpdate
 
-    Set result = New Dictionary
-    result("ok") = (m_refreshErrorCount = 0 And Not m_refreshCancelled)
-    result("cancelled") = m_refreshCancelled
-    result("errorCode") = m_refreshErrorCode
-    result("message") = m_refreshErrorMessage
-    result("detail") = m_refreshErrorDetail
-    result("failedRequests") = m_refreshErrorCount
-    result("warnings") = RefreshWarningsJson()
-    result("warningCount") = m_refreshWarningsCount
+    Set result = RefreshMakeResult()
     Set RefreshCore = result
     Exit Function
 
@@ -149,6 +147,21 @@ End Function
 
 
 ' --- Refresh state recording -------------------------------------------------
+
+Private Function RefreshMakeResult() As Object
+    Dim result As Object
+    Set result = New Dictionary
+    result("ok") = (m_refreshErrorCount = 0 And Not m_refreshCancelled)
+    result("cancelled") = m_refreshCancelled
+    result("errorCode") = m_refreshErrorCode
+    result("message") = m_refreshErrorMessage
+    result("detail") = m_refreshErrorDetail
+    result("failedRequests") = m_refreshErrorCount
+    result("warnings") = RefreshWarningsJson()
+    result("warningCount") = m_refreshWarningsCount
+    Set RefreshMakeResult = result
+End Function
+
 
 Private Sub RefreshResetState()
     m_refreshErrorCode = ""
@@ -221,11 +234,18 @@ End Function
 ' --- Error presentation ------------------------------------------------------
 
 Public Function RefreshShouldShowFailureDialog(ByVal result As Object) As Boolean
+    RefreshShouldShowFailureDialog = RefreshShouldShowFailureDialogFor(result, modTest.IsDevMode())
+End Function
+
+' Pure decision table: extracted so tests can exercise the ok/cancelled/dev
+' combinations without depending on the ambient DEV_MODE constant.
+Public Function RefreshShouldShowFailureDialogFor(ByVal result As Object, _
+                                                  ByVal devMode As Boolean) As Boolean
     If result Is Nothing Then Exit Function
     If DictKeyBool(result, "ok") Then Exit Function
     If DictKeyBool(result, "cancelled") Then Exit Function
-    If modTest.IsDevMode() Then Exit Function
-    RefreshShouldShowFailureDialog = True
+    If devMode Then Exit Function
+    RefreshShouldShowFailureDialogFor = True
 End Function
 
 Private Sub RefreshShowFailureDialog(ByVal result As Object)
@@ -296,12 +316,79 @@ Private Function RefreshLocalizedFailureMessage(ByVal code As String) As String
             RefreshLocalizedFailureMessage = RText("msgTimeout", "The refresh is taking longer than the client budget. The generation may still be running in Zotero; wait a moment and retry.")
         Case "network", "connect", "transport"
             RefreshLocalizedFailureMessage = RText("msgNetwork", "Cannot reach Zotero. Make sure Zotero is running, then retry.")
+        Case "http_409"
+            RefreshLocalizedFailureMessage = RText("msgBusy", "Another refresh is still running. Wait a moment and retry.")
+        Case "style_not_found"
+            RefreshLocalizedFailureMessage = RText("msgStyle", "The style failed to generate. Check the style script or reinstall the built-in style.")
+        Case "invalid_params"
+            RefreshLocalizedFailureMessage = RText("msgInvalidParams", "The request was rejected. Check the document/style state, then retry.")
+        Case "internal_error"
+            RefreshLocalizedFailureMessage = RText("msgInternal", "Zotero reported an internal error. Check the Zotero debug log, then retry.")
         Case "no-style"
             RefreshLocalizedFailureMessage = RText("msgNoStyle", "This document has no citation style selected.")
         Case Else
             RefreshLocalizedFailureMessage = RText("msgGeneric", "The refresh did not complete.")
     End Select
 End Function
+
+' --- Last-request error classification ------------------------------------
+' Parse a server error envelope from a non-2xx response body. Returns a
+' Dictionary {code,message}, or Nothing when the body is not an error envelope.
+Public Function RefreshParseErrorResponse(ByVal respText As String) As Object
+    On Error GoTo ErrHandler
+    If Len(respText) = 0 Then Exit Function
+
+    Dim envelope As Object
+    Set envelope = JsonParse(respText)
+    If Not DictIsDictionary(envelope) Then Exit Function
+    If Not envelope.Exists("error") Then Exit Function
+
+    Dim errorObject As Object
+    Set errorObject = DictKeyObject(envelope, "error")
+    If Not DictIsDictionary(errorObject) Then Exit Function
+
+    Dim result As Object
+    Set result = New Dictionary
+    result("code") = DictKeyString(errorObject, "code")
+    result("message") = DictKeyString(errorObject, "message")
+    Set RefreshParseErrorResponse = result
+    Exit Function
+
+ErrHandler:
+    DiagnosticsReraiseIfDev "modRefresh.RefreshParseErrorResponse"
+    Set RefreshParseErrorResponse = Nothing
+End Function
+
+Private Sub RefreshRecordLastRequestFailure()
+    On Error GoTo ErrHandler
+
+    Dim code As String
+    Dim message As String
+    Dim parsed As Object
+    Set parsed = RefreshParseErrorResponse(HttpGetLastErrorBody())
+
+    If Not parsed Is Nothing Then
+        code = DictKeyString(parsed, "code")
+        message = DictKeyString(parsed, "message")
+    ElseIf HttpGetLastErrorStatus() > 0 Then
+        code = "http_" & CStr(HttpGetLastErrorStatus())
+    Else
+        code = RefreshTransportCode()
+    End If
+
+    If LCase$(code) = "cancelled" Then
+        RefreshRecordCancelled
+        Exit Sub
+    End If
+    If Len(message) = 0 Then message = RefreshLocalizedFailureMessage(code)
+    If Len(code) = 0 Then code = "network"
+    RefreshRecordError code, message, HttpGetLastError()
+    Exit Sub
+
+ErrHandler:
+    DiagnosticsReraiseIfDev "modRefresh.RefreshRecordLastRequestFailure"
+    RefreshRecordError "network", RefreshLocalizedFailureMessage("network"), HttpGetLastError()
+End Sub
 
 ' --- Public refresh API ---
 
@@ -468,6 +555,7 @@ Public Function RefreshForStyleChange(ByVal previousStyle As Object, ByVal nextS
     On Error GoTo ErrHandler
 
     If SameStyle(previousStyle, nextStyle) Then Exit Function
+    RefreshResetState
 
     Dim originalRange As Range
     On Error Resume Next
@@ -526,13 +614,20 @@ CleanUp:
     ProgressClose
     RestoreRefreshSelection originalRange
     If batchStarted Then FieldEndBatchUpdate
+    Dim finalResult As Object
+    Set finalResult = RefreshMakeResult()
+    If RefreshShouldShowFailureDialog(finalResult) Then RefreshShowFailureDialog finalResult
     Exit Function
 
 ErrHandler:
     DiagnosticsReraiseIfDev "modRefresh.RefreshForStyleChange"
+    RefreshRecordError "vba", Err.Description, DiagnosticErrorText(Err.Number, Err.Source, Err.Description, Erl)
     ProgressClose
     RestoreRefreshSelection originalRange
     If batchStarted Then FieldEndBatchUpdate
+    Dim errorResult As Object
+    Set errorResult = RefreshMakeResult()
+    If RefreshShouldShowFailureDialog(errorResult) Then RefreshShowFailureDialog errorResult
     RefreshForStyleChange = False
 End Function
 
@@ -1661,12 +1756,9 @@ Private Function RequestRefresh(ByVal style As Object, _
     Dim respText As String
     respText = HttpPost(HttpBuildUrl("refresh"), JsonStringify(body))
     If Len(respText) = 0 Then
-        ' Transport/HTTP failure: keep the detail for the top-level dialog.
-        Dim transportCode As String
-        transportCode = RefreshTransportCode()
-        RefreshRecordError transportCode, _
-                           RefreshLocalizedFailureMessage(transportCode), _
-                           HttpGetLastError()
+        ' Transport/HTTP failure: prefer the server's error envelope (non-2xx
+        ' bodies are preserved by modHttp), then fall back to status/transport.
+        RefreshRecordLastRequestFailure
         Exit Function
     End If
 
@@ -1859,6 +1951,7 @@ Private Sub EnsureRefreshI10n()
         "msgTimeout", "刷新等待超时。生成可能仍在 Zotero 中进行，请稍后重试。", _
         "msgNetwork", "无法连接 Zotero。请确认 Zotero 正在运行，然后重试。", _
         "msgBusy", "上一次刷新尚未结束，请稍后重试。", _
+        "msgWarningsStatusSuffix", " 个条目不可访问，刷新结果使用了文档内缓存。", _
         "msgRateLimit", "请求过于频繁，请稍后重试。", _
         "msgStyle", "样式生成失败。请检查样式脚本，或重新安装内置样式。", _
         "msgInvalidParams", "请求被拒绝。请检查文档与样式状态后重试。", _
@@ -1875,6 +1968,7 @@ Private Sub EnsureRefreshI10n()
         "msgTimeout", "The refresh is taking longer than the client budget. The generation may still be running in Zotero; wait a moment and retry.", _
         "msgNetwork", "Cannot reach Zotero. Make sure Zotero is running, then retry.", _
         "msgBusy", "Another refresh is still running. Wait a moment and retry.", _
+        "msgWarningsStatusSuffix", " inaccessible item(s); the refresh used the cached item data.", _
         "msgRateLimit", "Too many requests. Wait a moment and retry.", _
         "msgStyle", "The style failed to generate. Check the style script or reinstall the built-in style.", _
         "msgInvalidParams", "The request was rejected. Check the document/style state, then retry.", _
