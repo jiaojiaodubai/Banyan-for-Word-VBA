@@ -14,12 +14,67 @@ Option Explicit
 
 Private m_i18nReady As Boolean
 
+' Aggregated state for one refresh action. HTTP failures are not raised as VBA
+' errors, so the top-level entry point collects them here and shows one dialog.
+Private m_refreshErrorCode As String
+Private m_refreshErrorMessage As String
+Private m_refreshErrorDetail As String
+Private m_refreshErrorCount As Long
+Private m_refreshCancelled As Boolean
+Private m_refreshWarnings As Collection
+Private m_refreshWarningKeys As Object
+Private m_refreshWarningsCount As Long
+
 
 ' --- Ribbon action ---
 
+' --- RefreshAction - User-facing refresh with one aggregated error dialog. ---
 Public Sub RefreshAction()
     EnsureRefreshI10n
 
+    Dim result As Object
+    Set result = RefreshCore(False)
+
+    If RefreshShouldShowFailureDialog(result) Then
+        RefreshShowFailureDialog result
+    End If
+End Sub
+
+
+' --- RefreshSilent - Dialog-free refresh for automation and tests. ---
+' Returns a Dictionary:
+'   ok, cancelled, errorCode, message, detail, failedRequests,
+'   warnings (JSON text), warningCount
+'
+' When targetRange is given, only that range is refreshed (the pre-M1
+' AutomationRefresh semantics). Without it, the refreshAll preference decides
+' between the chapter loop and the current selection's chapter.
+Public Function RefreshSilent(Optional ByVal syncItemsOverride As Variant, _
+                              Optional ByVal targetRange As Range) As Object
+    If targetRange Is Nothing Then
+        If IsMissing(syncItemsOverride) Then
+            Set RefreshSilent = RefreshCore(True)
+        Else
+            Set RefreshSilent = RefreshCore(True, syncItemsOverride)
+        End If
+    Else
+        If IsMissing(syncItemsOverride) Then
+            Set RefreshSilent = RefreshCore(True, , targetRange)
+        Else
+            Set RefreshSilent = RefreshCore(True, syncItemsOverride, targetRange)
+        End If
+    End If
+End Function
+
+
+' --- RefreshCore - Shared refresh body (no dialog is shown here). ---
+Private Function RefreshCore(ByVal silent As Boolean, _
+                             Optional ByVal syncItemsOverride As Variant, _
+                             Optional ByVal targetRange As Range) As Object
+    EnsureRefreshI10n
+    RefreshResetState
+
+    Dim result As Object
     Dim originalRange As Range
     On Error Resume Next
     Set originalRange = Selection.Range.Duplicate
@@ -29,7 +84,9 @@ Public Sub RefreshAction()
     FieldBeginBatchUpdate
     batchStarted = True
 
-    ProgressOpen RText("progressReason", "Refreshing Banyan fields...")
+    If Not silent Then
+        ProgressOpen RText("progressReason", "Refreshing Banyan fields...")
+    End If
 
     Dim globalEndnoteMode As Boolean
     globalEndnoteMode = FieldIsEndnoteGlobalMode()
@@ -40,43 +97,211 @@ Public Sub RefreshAction()
     Else
         Set pref = PreferenceEnsure()
     End If
-    If pref Is Nothing Then GoTo CleanUp
+    If pref Is Nothing Then
+        RefreshRecordError "no-style", RText("msgNoStyle", "This document has no citation style selected."), ""
+        GoTo CleanUp
+    End If
 
-    If globalEndnoteMode Or DictKeyBool(pref, "refreshAll") Then
-        RefreshAll DictKeyBool(pref, "syncItems")
+    Dim syncItems As Boolean
+    If IsMissing(syncItemsOverride) Then
+        syncItems = DictKeyBool(pref, "syncItems")
     Else
-        Dim targetRange As Range
-        Set targetRange = GetUpdateRangeForSelection()
-        If targetRange Is Nothing Then GoTo CleanUp
-        RefreshInRange targetRange, DictKeyBool(pref, "syncItems")
+        syncItems = CBool(syncItemsOverride)
+    End If
+
+    If Not targetRange Is Nothing Then
+        ' Single explicit range (automation/perf path): no chapter loop.
+        RefreshInRange targetRange, syncItems
+    ElseIf globalEndnoteMode Or DictKeyBool(pref, "refreshAll") Then
+        RefreshAll syncItems
+    Else
+        Dim selectionRange As Range
+        Set selectionRange = GetUpdateRangeForSelection()
+        If Not selectionRange Is Nothing Then
+            RefreshInRange selectionRange, syncItems
+        End If
     End If
 
 CleanUp:
-    ProgressClose
+    If Not silent Then
+        ProgressClose
+    End If
     RestoreRefreshSelection originalRange
     If batchStarted Then FieldEndBatchUpdate
-    Exit Sub
+
+    Set result = New Dictionary
+    result("ok") = (m_refreshErrorCount = 0 And Not m_refreshCancelled)
+    result("cancelled") = m_refreshCancelled
+    result("errorCode") = m_refreshErrorCode
+    result("message") = m_refreshErrorMessage
+    result("detail") = m_refreshErrorDetail
+    result("failedRequests") = m_refreshErrorCount
+    result("warnings") = RefreshWarningsJson()
+    result("warningCount") = m_refreshWarningsCount
+    Set RefreshCore = result
+    Exit Function
 
 ErrHandler:
-    DiagnosticsReraiseIfDev "modRefresh.RefreshAction"
-    Dim errNumber As Long
-    Dim errSource As String
-    Dim errDescription As String
-    Dim errLine As Long
-    errNumber = Err.Number
-    errSource = Err.Source
-    errDescription = Err.Description
-    errLine = Erl
+    DiagnosticsReraiseIfDev "modRefresh.RefreshCore"
+    RefreshRecordError "vba", Err.Description, DiagnosticErrorText(Err.Number, Err.Source, Err.Description, Erl)
+    Resume CleanUp
+End Function
 
-    ProgressClose
-    RestoreRefreshSelection originalRange
-    If batchStarted Then FieldEndBatchUpdate
-    DiagnosticShowError RText("dialogTitle", "Banyan Refresh"), _
-                        Replace(RText("error", "Failed to refresh Banyan fields: {message}"), _
-                                "{message}", errDescription), _
-                        errNumber, errSource, errDescription, errLine
+
+' --- Refresh state recording -------------------------------------------------
+
+Private Sub RefreshResetState()
+    m_refreshErrorCode = ""
+    m_refreshErrorMessage = ""
+    m_refreshErrorDetail = ""
+    m_refreshErrorCount = 0
+    m_refreshCancelled = False
+    Set m_refreshWarnings = New Collection
+    Set m_refreshWarningKeys = New Dictionary
+    m_refreshWarningsCount = 0
 End Sub
 
+Private Sub RefreshRecordError(ByVal code As String, ByVal message As String, ByVal detail As String)
+    m_refreshErrorCount = m_refreshErrorCount + 1
+    If Len(m_refreshErrorCode) = 0 Then
+        m_refreshErrorCode = code
+        m_refreshErrorMessage = message
+        m_refreshErrorDetail = detail
+    End If
+    Debug.Print "[Banyan][Refresh] error " & CStr(m_refreshErrorCount) & ": [" & code & "] " & message
+End Sub
+
+Private Sub RefreshRecordCancelled()
+    m_refreshCancelled = True
+    Debug.Print "[Banyan][Refresh] cancelled by user"
+End Sub
+
+Private Sub RefreshRecordWarnings(ByVal warnings As Object)
+    If warnings Is Nothing Then Exit Sub
+    If m_refreshWarnings Is Nothing Then Set m_refreshWarnings = New Collection
+    If m_refreshWarningKeys Is Nothing Then Set m_refreshWarningKeys = New Dictionary
+
+    ' One refresh action can span several chapters, each with its own /refresh
+    ' response; merge warnings across requests instead of keeping the last one.
+    ' De-duplicate by reason + URI (or context when there is no URI) so the
+    ' document-items UI sees one entry per affected item.
+    Dim warning As Variant
+    Dim warningObject As Object
+    Dim warningKey As String
+    For Each warning In warnings
+        If IsObject(warning) Then
+            Set warningObject = warning
+            warningKey = DictKeyString(warningObject, "code") & "|" & _
+                         DictKeyString(warningObject, "reason")
+            If Len(DictKeyString(warningObject, "uri")) > 0 Then
+                warningKey = warningKey & "|" & DictKeyString(warningObject, "uri")
+            Else
+                warningKey = warningKey & "|ctx:" & DictKeyString(warningObject, "contextId")
+            End If
+            If Not m_refreshWarningKeys.Exists(warningKey) Then
+                m_refreshWarningKeys.Add warningKey, True
+                m_refreshWarnings.Add warningObject
+            End If
+        End If
+    Next warning
+
+    m_refreshWarningsCount = m_refreshWarnings.Count
+    If m_refreshWarningsCount > 0 Then
+        Debug.Print "[Banyan][Refresh] warnings=" & CStr(m_refreshWarningsCount) & _
+                    " " & Left$(RefreshWarningsJson(), 500)
+    End If
+End Sub
+
+Private Function RefreshWarningsJson() As String
+    If m_refreshWarnings Is Nothing Then Exit Function
+    If m_refreshWarnings.Count = 0 Then Exit Function
+    RefreshWarningsJson = JsonStringify(m_refreshWarnings)
+End Function
+
+' --- Error presentation ------------------------------------------------------
+
+Public Function RefreshShouldShowFailureDialog(ByVal result As Object) As Boolean
+    If result Is Nothing Then Exit Function
+    If DictKeyBool(result, "ok") Then Exit Function
+    If DictKeyBool(result, "cancelled") Then Exit Function
+    If modTest.IsDevMode() Then Exit Function
+    RefreshShouldShowFailureDialog = True
+End Function
+
+Private Sub RefreshShowFailureDialog(ByVal result As Object)
+    Dim code As String
+    Dim message As String
+    Dim detailText As String
+    code = DictKeyString(result, "errorCode")
+    message = DictKeyString(result, "message")
+    detailText = DictKeyString(result, "detail")
+
+    If Len(message) = 0 Then
+        message = RText("msgGeneric", "The refresh did not complete.")
+    End If
+    Dim suggestion As String
+    suggestion = RefreshSuggestion(code, message)
+    If Len(suggestion) > 0 Then
+        If StrComp(suggestion, message, vbBinaryCompare) <> 0 Then
+            message = message & vbCrLf & suggestion
+        End If
+    End If
+
+    DiagnosticShowMessage RText("dialogTitle", "Banyan Refresh") & " (" & code & ")", _
+                           message, detailText, vbExclamation
+End Sub
+
+Private Function RefreshSuggestion(ByVal code As String, ByVal message As String) As String
+    Select Case LCase$(code)
+        Case "timeout"
+            RefreshSuggestion = RText("msgTimeout", "The refresh is taking longer than the client budget. The generation may still be running in Zotero; wait a moment and retry.")
+        Case "network", "connect", "transport"
+            RefreshSuggestion = RText("msgNetwork", "Cannot reach Zotero. Make sure Zotero is running, then retry.")
+        Case "http_409"
+            RefreshSuggestion = RText("msgBusy", "Another refresh is still running. Wait a moment and retry.")
+        Case "http_429"
+            RefreshSuggestion = RText("msgRateLimit", "Too many requests. Wait a moment and retry.")
+        Case "style_not_found"
+            RefreshSuggestion = RText("msgStyle", "The style failed to generate. Check the style script or reinstall the built-in style.")
+        Case "invalid_params"
+            RefreshSuggestion = RText("msgInvalidParams", "The request was rejected. Check the document/style state, then retry.")
+        Case "internal_error"
+            RefreshSuggestion = RText("msgInternal", "Zotero reported an internal error. Check the Zotero debug log, then retry.")
+        Case "no-style"
+            RefreshSuggestion = RText("msgNoStyle", "This document has no citation style selected.")
+        Case Else
+            RefreshSuggestion = RText("msgGenericSuggestion", "The refresh did not complete. Retry; if it happens again, check the Zotero debug log.")
+    End Select
+End Function
+
+
+' --- Request failure helpers -------------------------------------------------
+
+Private Function RefreshTransportCode() As String
+    Select Case HttpGetLastErrorKind()
+        Case "timeout"
+            RefreshTransportCode = "timeout"
+        Case "connect"
+            RefreshTransportCode = "connect"
+        Case "http"
+            RefreshTransportCode = "http"
+        Case Else
+            RefreshTransportCode = "network"
+    End Select
+End Function
+
+Private Function RefreshLocalizedFailureMessage(ByVal code As String) As String
+    Select Case LCase$(code)
+        Case "timeout"
+            RefreshLocalizedFailureMessage = RText("msgTimeout", "The refresh is taking longer than the client budget. The generation may still be running in Zotero; wait a moment and retry.")
+        Case "network", "connect", "transport"
+            RefreshLocalizedFailureMessage = RText("msgNetwork", "Cannot reach Zotero. Make sure Zotero is running, then retry.")
+        Case "no-style"
+            RefreshLocalizedFailureMessage = RText("msgNoStyle", "This document has no citation style selected.")
+        Case Else
+            RefreshLocalizedFailureMessage = RText("msgGeneric", "The refresh did not complete.")
+    End Select
+End Function
 
 ' --- Public refresh API ---
 
@@ -136,12 +361,13 @@ CleanUp:
 
 ErrHandler:
     DiagnosticsReraiseIfDev "modRefresh.RefreshInRange"
+    RefreshRecordError "vba", Err.Description, DiagnosticErrorText(Err.Number, Err.Source, Err.Description, Erl)
     If batchStarted Then FieldEndBatchUpdate
     RefreshInRange = False
 End Function
 
 Public Sub RefreshAll(Optional ByVal syncItemsOverride As Variant)
-    On Error GoTo CleanUp
+    On Error GoTo ErrHandler
 
     Dim originalRange As Range
     Set originalRange = Selection.Range.Duplicate
@@ -226,6 +452,12 @@ Public Sub RefreshAll(Optional ByVal syncItemsOverride As Variant)
     If DictKeyString(style, "citationType") = "intext-citation" Then
         FieldDeleteBibliographyFieldsInNoteStories
     End If
+    Exit Sub
+
+ErrHandler:
+    DiagnosticsReraiseIfDev "modRefresh.RefreshAll"
+    RefreshRecordError "vba", Err.Description, DiagnosticErrorText(Err.Number, Err.Source, Err.Description, Erl)
+    Resume CleanUp
 
 CleanUp:
     RestoreRefreshSelection originalRange
@@ -1428,21 +1660,80 @@ Private Function RequestRefresh(ByVal style As Object, _
 
     Dim respText As String
     respText = HttpPost(HttpBuildUrl("refresh"), JsonStringify(body))
-    If Len(respText) = 0 Then Exit Function
+    If Len(respText) = 0 Then
+        ' Transport/HTTP failure: keep the detail for the top-level dialog.
+        Dim transportCode As String
+        transportCode = RefreshTransportCode()
+        RefreshRecordError transportCode, _
+                           RefreshLocalizedFailureMessage(transportCode), _
+                           HttpGetLastError()
+        Exit Function
+    End If
 
     Dim envelope As Object
     Set envelope = JsonParse(respText)
-    If envelope Is Nothing Then Exit Function
-    If Not EnvelopeOk(envelope) Then Exit Function
-    If Not DictHasKey(envelope, "data") Then Exit Function
-    If Not DictIsDictionary(envelope("data")) Then Exit Function
+    If envelope Is Nothing Then
+        RefreshRecordError "protocol", _
+                           RText("msgProtocol", "Cannot parse the refresh response."), _
+                           Left$(respText, 500)
+        Exit Function
+    End If
+    If Not EnvelopeOk(envelope) Then
+        Dim failureCode As String
+        Dim failureMessage As String
+        failureCode = "http"
+        failureMessage = ""
+        If envelope.Exists("error") Then
+            If DictIsDictionary(envelope("error")) Then
+                failureCode = DictKeyString(envelope("error"), "code")
+                failureMessage = DictKeyString(envelope("error"), "message")
+            End If
+        End If
+        If failureCode = "cancelled" Then
+            RefreshRecordCancelled
+        Else
+            If Len(failureMessage) = 0 Then
+                failureMessage = RefreshLocalizedFailureMessage(failureCode)
+            End If
+            RefreshRecordError failureCode, failureMessage, HttpGetLastError()
+        End If
+        Exit Function
+    End If
+    If Not DictHasKey(envelope, "data") Then
+        RefreshRecordError "protocol", RText("msgProtocol", "Cannot parse the refresh response."), Left$(respText, 500)
+        Exit Function
+    End If
+    If Not DictIsDictionary(envelope("data")) Then
+        RefreshRecordError "protocol", RText("msgProtocol", "Cannot parse the refresh response."), Left$(respText, 500)
+        Exit Function
+    End If
 
     Dim data As Object
     Set data = envelope("data")
-    If Not DictHasKey(data, "citations") Then Exit Function
-    If Not DictHasKey(data, "bibliography") Then Exit Function
-    If Not DictIsCollection(data("citations")) Then Exit Function
-    If Not DictIsCollection(data("bibliography")) Then Exit Function
+    If Not DictHasKey(data, "citations") Then
+        RefreshRecordError "protocol", RText("msgProtocol", "Cannot parse the refresh response."), Left$(respText, 500)
+        Exit Function
+    End If
+    If Not DictHasKey(data, "bibliography") Then
+        RefreshRecordError "protocol", RText("msgProtocol", "Cannot parse the refresh response."), Left$(respText, 500)
+        Exit Function
+    End If
+    If Not DictIsCollection(data("citations")) Then
+        RefreshRecordError "protocol", RText("msgProtocol", "Cannot parse the refresh response."), Left$(respText, 500)
+        Exit Function
+    End If
+    If Not DictIsCollection(data("bibliography")) Then
+        RefreshRecordError "protocol", RText("msgProtocol", "Cannot parse the refresh response."), Left$(respText, 500)
+        Exit Function
+    End If
+
+    ' Warnings are non-fatal: record them for the front-end/automation and keep
+    ' applying the (complete) refresh payload.
+    If DictHasKey(data, "warnings") Then
+        If DictIsCollection(DictKeyObject(data, "warnings")) Then
+            RefreshRecordWarnings DictKeyObject(data, "warnings")
+        End If
+    End If
 
     Set RequestRefresh = data
     Exit Function
@@ -1564,12 +1855,34 @@ Private Sub EnsureRefreshI10n()
     I10nRegisterTable msoLanguageIDSimplifiedChinese, "refresh", _
         "dialogTitle", "Banyan 刷新", _
         "error", "刷新 Banyan 内容失败：{message}", _
-        "progressReason", "正在刷新 Banyan 内容..."
+        "progressReason", "正在刷新 Banyan 内容...", _
+        "msgTimeout", "刷新等待超时。生成可能仍在 Zotero 中进行，请稍后重试。", _
+        "msgNetwork", "无法连接 Zotero。请确认 Zotero 正在运行，然后重试。", _
+        "msgBusy", "上一次刷新尚未结束，请稍后重试。", _
+        "msgRateLimit", "请求过于频繁，请稍后重试。", _
+        "msgStyle", "样式生成失败。请检查样式脚本，或重新安装内置样式。", _
+        "msgInvalidParams", "请求被拒绝。请检查文档与样式状态后重试。", _
+        "msgInternal", "Zotero 报告内部错误。请查看 Zotero 调试日志后重试。", _
+        "msgNoStyle", "本文档还没有选择引用样式。", _
+        "msgProtocol", "无法解析刷新响应。", _
+        "msgGeneric", "刷新未完成。", _
+        "msgGenericSuggestion", "刷新未完成。请重试；若再次发生，请查看 Zotero 调试日志。"
 
     I10nRegisterTable msoLanguageIDEnglishUS, "refresh", _
         "dialogTitle", "Banyan Refresh", _
         "error", "Failed to refresh Banyan fields: {message}", _
-        "progressReason", "Refreshing Banyan fields..."
+        "progressReason", "Refreshing Banyan fields...", _
+        "msgTimeout", "The refresh is taking longer than the client budget. The generation may still be running in Zotero; wait a moment and retry.", _
+        "msgNetwork", "Cannot reach Zotero. Make sure Zotero is running, then retry.", _
+        "msgBusy", "Another refresh is still running. Wait a moment and retry.", _
+        "msgRateLimit", "Too many requests. Wait a moment and retry.", _
+        "msgStyle", "The style failed to generate. Check the style script or reinstall the built-in style.", _
+        "msgInvalidParams", "The request was rejected. Check the document/style state, then retry.", _
+        "msgInternal", "Zotero reported an internal error. Check the Zotero debug log, then retry.", _
+        "msgNoStyle", "This document has no citation style selected.", _
+        "msgProtocol", "Cannot parse the refresh response.", _
+        "msgGeneric", "The refresh did not complete.", _
+        "msgGenericSuggestion", "The refresh did not complete. Retry; if it happens again, check the Zotero debug log."
 
     m_i18nReady = True
 End Sub

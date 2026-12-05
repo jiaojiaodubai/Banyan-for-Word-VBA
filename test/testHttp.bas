@@ -20,6 +20,7 @@ Public Function RunTests() As String
     report = report & TestResult("Decode base64+UTF8 Chinese", TestHttpDecodeChinese()) & vbCrLf
     report = report & TestResult("Decode base64+UTF8 emoji pair", TestHttpDecodeEmoji()) & vbCrLf
     report = report & TestResult("JsonStringify body ASCII-only", TestHttpJsonAsciiBody()) & vbCrLf
+    report = report & TestResult("retry only connection-class errors", TestHttpRetryClassification()) & vbCrLf
     RunTests = report
 End Function
 
@@ -68,6 +69,21 @@ Private Function TestHttpJsonAsciiBody() As Boolean
         End If
     Next i
     TestHttpJsonAsciiBody = ok And (InStr(1, js, "\u4e2d\u6587\u6d4b\u8bd5", vbBinaryCompare) > 0)
+End Function
+
+
+Private Function TestHttpRetryClassification() As Boolean
+    ' Timeouts consumed the full budget and must never be replayed; connection
+    ' failures never reached the server and may be retried on the fallback port.
+    Dim ok As Boolean
+    ok = Not HttpIsRetryableTransportError(12002)          ' receive timeout
+    ok = ok And Not HttpIsRetryableTransportError(-2147012894) ' 0x80072EE2 timeout
+    ok = ok And HttpIsRetryableTransportError(12029)       ' cannot connect
+    ok = ok And HttpIsRetryableTransportError(-2147012867)  ' 0x80072EFD cannot connect
+    ok = ok And Not HttpIsRetryableTransportError(12030)   ' may have reached server
+    ok = ok And HttpIsRetryableTransportError(10061)       ' refused
+    ok = ok And Not HttpIsRetryableTransportError(0)
+    TestHttpRetryClassification = ok
 End Function
 
 

@@ -31,11 +31,19 @@ Private Const HTTP_CONNECT_TIMEOUT_MS As Long = 10000
 Private Const HTTP_SEND_TIMEOUT_MS    As Long = 30000
 Private Const HTTP_RECEIVE_TIMEOUT_MS As Long = 300000
 
+' WinHTTP/Winsock error codes (low word of the COM error number).
+Private Const HTTP_ERROR_TIMEOUT As Long = 12002
+Private Const HTTP_ERROR_NAME_NOT_RESOLVED As Long = 12028
+Private Const HTTP_ERROR_CANNOT_CONNECT As Long = 12029
+Private Const WINSOCK_ERROR_CONNECTION_REFUSED As Long = 10061
+
 ' Host is always IPv4 loopback - see HttpGetBaseUrl for why.
 Private Const BASE_HOST As String = "127.0.0.1"
 
 Private m_lastError As String
 Private m_lastTransportError As Boolean
+Private m_lastErrorCode As Long
+Private m_lastErrorStatus As Long
 Private m_activePort As String
 
 
@@ -56,18 +64,39 @@ End Function
 Public Function HttpPost(ByVal url As String, _
                          Optional ByVal body As String = "", _
                          Optional ByVal headers As Variant) As String
-    m_lastError = ""
-    m_lastTransportError = False
+    HttpResetLastError
     HttpPost = HttpPostOnce(url, body, headers)
 
     If m_lastTransportError Then
-        Dim retryUrl As String
-        retryUrl = AlternatePortUrl(url)
-        If Len(retryUrl) > 0 Then
-            m_lastError = ""
-            m_lastTransportError = False
-            HttpPost = HttpPostOnce(retryUrl, body, headers)
-            If Not m_lastTransportError Then RememberPort retryUrl
+        ' Retry only when the failure was a connection-class error. A receive
+        ' timeout (12002) already consumed the full budget; replaying the same
+        ' body on the fallback port would freeze the UI for another window and
+        ' could even hit a different Zotero instance. macOS keeps its legacy
+        ' retry because curl exit codes are not surfaced here.
+        If IsMac() Or HttpIsRetryableTransportError(m_lastErrorCode) Then
+            Dim firstError As String
+            Dim firstCode As Long
+            Dim firstStatus As Long
+            firstError = m_lastError
+            firstCode = m_lastErrorCode
+            firstStatus = m_lastErrorStatus
+
+            Dim retryUrl As String
+            retryUrl = AlternatePortUrl(url)
+            If Len(retryUrl) > 0 Then
+                HttpResetLastError
+                HttpPost = HttpPostOnce(retryUrl, body, headers)
+                If m_lastTransportError Then
+                    ' Keep the first attempt visible: the retry's connection
+                    ' error is not the whole story.
+                    m_lastError = "First attempt:" & vbCrLf & firstError & _
+                                  vbCrLf & "Retry (" & retryUrl & "):" & vbCrLf & m_lastError
+                    m_lastErrorCode = firstCode
+                    m_lastErrorStatus = firstStatus
+                Else
+                    RememberPort retryUrl
+                End If
+            End If
         End If
     Else
         RememberPort url
@@ -92,18 +121,33 @@ End Function
 ' Zotero's server rejects MSXML requests without them.
 
 Public Function HttpGet(ByVal url As String, Optional ByVal headers As Variant) As String
-    m_lastError = ""
-    m_lastTransportError = False
+    HttpResetLastError
     HttpGet = HttpGetOnce(url, headers)
 
     If m_lastTransportError Then
-        Dim retryUrl As String
-        retryUrl = AlternatePortUrl(url)
-        If Len(retryUrl) > 0 Then
-            m_lastError = ""
-            m_lastTransportError = False
-            HttpGet = HttpGetOnce(retryUrl, headers)
-            If Not m_lastTransportError Then RememberPort retryUrl
+        ' Connection-class failures only; see HttpPost for the rationale.
+        If IsMac() Or HttpIsRetryableTransportError(m_lastErrorCode) Then
+            Dim firstError As String
+            Dim firstCode As Long
+            Dim firstStatus As Long
+            firstError = m_lastError
+            firstCode = m_lastErrorCode
+            firstStatus = m_lastErrorStatus
+
+            Dim retryUrl As String
+            retryUrl = AlternatePortUrl(url)
+            If Len(retryUrl) > 0 Then
+                HttpResetLastError
+                HttpGet = HttpGetOnce(retryUrl, headers)
+                If m_lastTransportError Then
+                    m_lastError = "First attempt:" & vbCrLf & firstError & _
+                                  vbCrLf & "Retry (" & retryUrl & "):" & vbCrLf & m_lastError
+                    m_lastErrorCode = firstCode
+                    m_lastErrorStatus = firstStatus
+                Else
+                    RememberPort retryUrl
+                End If
+            End If
         End If
     Else
         RememberPort url
@@ -142,6 +186,7 @@ Private Function HttpPostWin(ByVal url As String, _
     http.send body
 
     If http.status < 200 Or http.status >= 300 Then
+        m_lastErrorStatus = CLng(http.status)
         m_lastError = HttpStatusText("POST", CleanUrl(url), CLng(http.status), CStr(http.statusText), CStr(http.responseText))
         HttpPostWin = ""
         Set http = Nothing
@@ -153,6 +198,7 @@ Private Function HttpPostWin(ByVal url As String, _
     Exit Function
 ErrHandler:
     m_lastTransportError = True
+    m_lastErrorCode = Err.Number
     m_lastError = HttpErrorText("POST", url, Err.Number, Err.Source, Err.Description)
     HttpPostWin = ""
 End Function
@@ -177,6 +223,7 @@ Private Function HttpGetWin(ByVal url As String, ByVal headers As Variant) As St
     http.send
 
     If http.status < 200 Or http.status >= 300 Then
+        m_lastErrorStatus = CLng(http.status)
         m_lastError = HttpStatusText("GET", CleanUrl(url), CLng(http.status), CStr(http.statusText), CStr(http.responseText))
         HttpGetWin = ""
         Set http = Nothing
@@ -188,6 +235,7 @@ Private Function HttpGetWin(ByVal url As String, ByVal headers As Variant) As St
     Exit Function
 ErrHandler:
     m_lastTransportError = True
+    m_lastErrorCode = Err.Number
     m_lastError = HttpErrorText("GET", url, Err.Number, Err.Source, Err.Description)
     HttpGetWin = ""
 End Function
@@ -492,6 +540,65 @@ End Function
 Public Function HttpGetLastError() As String
     HttpGetLastError = m_lastError
 End Function
+
+' --- HttpGetLastErrorCode - Raw transport error number (0 for HTTP errors). ---
+Public Function HttpGetLastErrorCode() As Long
+    HttpGetLastErrorCode = m_lastErrorCode
+End Function
+
+' --- HttpGetLastErrorStatus - HTTP status when the server answered. ---
+Public Function HttpGetLastErrorStatus() As Long
+    HttpGetLastErrorStatus = m_lastErrorStatus
+End Function
+
+' --- HttpGetLastErrorKind - Coarse diagnostic class for the last failure. ---
+' "http"      - the server answered with a non-2xx status
+' "timeout"   - receive/connect timeout (no retry, budget consumed)
+' "connect"   - connection-class error (safe to retry on the fallback port)
+' "transport" - any other transport failure
+' ""          - no failure recorded
+' When a fallback retry failed too, the first failure's code/status are kept,
+' so the kind describes the FIRST attempt (that is what the user needs to see).
+Public Function HttpGetLastErrorKind() As String
+    If Len(m_lastError) = 0 Then Exit Function
+    If m_lastErrorStatus > 0 Then
+        HttpGetLastErrorKind = "http"
+    ElseIf m_lastTransportError Then
+        Dim code As Long
+        code = LowWord(m_lastErrorCode)
+        If code = HTTP_ERROR_TIMEOUT Then
+            HttpGetLastErrorKind = "timeout"
+        ElseIf HttpIsRetryableTransportError(m_lastErrorCode) Then
+            HttpGetLastErrorKind = "connect"
+        Else
+            HttpGetLastErrorKind = "transport"
+        End If
+    End If
+End Function
+
+' --- HttpIsRetryableTransportError - May this failure be retried elsewhere? ---
+' Only failures that provably never reached the server are retried: name
+' resolution, cannot-connect, and refused connections. 12002 timeouts already
+' consumed the budget. 12030 ERROR_WINHTTP_CONNECTION_ERROR is excluded on
+' purpose: the connection was established and may have reached Zotero before
+' it failed, so replaying a (possibly large, side-effecting) refresh could run
+' the same generation twice.
+Public Function HttpIsRetryableTransportError(ByVal errNumber As Long) As Boolean
+    Select Case LowWord(errNumber)
+        Case HTTP_ERROR_NAME_NOT_RESOLVED, _
+             HTTP_ERROR_CANNOT_CONNECT, _
+             WINSOCK_ERROR_CONNECTION_REFUSED
+            HttpIsRetryableTransportError = True
+    End Select
+End Function
+
+' --- HttpResetLastError - Clear the diagnostic state before a request. ---
+Private Sub HttpResetLastError()
+    m_lastError = ""
+    m_lastTransportError = False
+    m_lastErrorCode = 0
+    m_lastErrorStatus = 0
+End Sub
 
 
 Private Function HttpStatusText(ByVal method As String, _

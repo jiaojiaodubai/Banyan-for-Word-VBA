@@ -27,8 +27,33 @@ Public Function RunTests() As String
     report = report & TestResult("restyle applies new Word styles", TestRestyleBibliography()) & vbCrLf
     m_failure = ""
     report = report & TestResult("bibliography diff in endnote story", TestEndnoteStoryBibliography()) & vbCrLf
+    m_failure = ""
+    report = report & TestResult("refresh failure dialog gating", TestRefreshDialogGating()) & vbCrLf
     RunTests = report
 End Function
+
+Private Function TestRefreshDialogGating() As Boolean
+    ' The dev gate imports modTest with DEV_MODE=True, so a failed refresh must
+    ' never pop a dialog during tests; cancelled/ok results are silent too.
+    Dim result As Object
+    Set result = New Dictionary
+    result("ok") = False
+    result("cancelled") = False
+    result("errorCode") = "network"
+    result("message") = "offline"
+    Dim ok As Boolean
+    ok = Not RefreshShouldShowFailureDialog(result)
+
+    result("cancelled") = True
+    ok = ok And Not RefreshShouldShowFailureDialog(result)
+
+    result("cancelled") = False
+    result("ok") = True
+    ok = ok And Not RefreshShouldShowFailureDialog(result)
+
+    TestRefreshDialogGating = ok
+End Function
+
 
 Private Function TestBibliographyMultipleSegments() As Boolean
     On Error GoTo ErrHandler

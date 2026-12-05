@@ -36,6 +36,7 @@ Option Explicit
 '   AutomationInsertPendingCitationForKey(itemKeysCsv) As Boolean
 '   AutomationInsertPendingBibliography() As Boolean
 '   AutomationRefresh() As Boolean
+'   AutomationLastRefreshResult() As Object
 ' ============================================================================
 
 ' Zotero's local API mirrors Web API v3 under /api/users/0; host and port
@@ -51,6 +52,9 @@ Private Const PLACEHOLDER_COLOR As String = "#ff0000"
 ' AutomationItemsSnapshot and consumed by AutomationItemGetByKey.
 Private m_snapshot As Collection
 Private m_snapshotByKey As Object
+
+' Last RefreshSilent result (Dictionary) for agent-side diagnostics.
+Private m_lastRefreshResult As Object
 
 
 ' --- Styles -----------------------------------------------------------------
@@ -496,16 +500,29 @@ End Function
 
 ' --- Refresh ------------------------------------------------------------------
 
-' --- AutomationRefresh - Refresh the whole document with syncItems=True. ---
-' Uses the dialog-free core, not RefreshAction.
+' --- AutomationRefresh - Refresh the main-text range with syncItems=True. ---
+' Keeps the pre-M1 single-range semantics (RefreshInRange(ActiveDocument.Content))
+' while using RefreshSilent so no error dialog can block an unattended run.
 Public Function AutomationRefresh() As Boolean
     On Error GoTo ErrHandler
-    AutomationRefresh = RefreshInRange(ActiveDocument.Content, True)
+    Set m_lastRefreshResult = RefreshSilent(True, ActiveDocument.Content)
+    If m_lastRefreshResult Is Nothing Then Exit Function
+    AutomationRefresh = DictKeyBool(m_lastRefreshResult, "ok")
+    If Not AutomationRefresh Then
+        LogAutomation "refresh failed: [" & DictKeyString(m_lastRefreshResult, "errorCode") & "] " & _
+                      DictKeyString(m_lastRefreshResult, "message")
+    End If
     Exit Function
 
 ErrHandler:
     DiagnosticsReraiseIfDev "modAutomation.AutomationRefresh"
     AutomationRefresh = False
+End Function
+
+
+' --- AutomationLastRefreshResult - Last silent refresh report (agent use). ---
+Public Function AutomationLastRefreshResult() As Object
+    Set AutomationLastRefreshResult = m_lastRefreshResult
 End Function
 
 
