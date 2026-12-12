@@ -73,10 +73,17 @@ The rest of this file is for people building, extending, or testing the add-in f
 | `Banyan.dotm` | Built Word template/add-in artifact (release build; what end users install). |
 | `Ribbon.xml` | Custom Ribbon UI definition; callbacks dispatch to `modRibbonCallbacks`. |
 | `src/*.bas`, `src/*.cls`, `src/*.frm` (+ `.frx`) | Exported VBA source modules (see table below). |
-| `test/test*.bas` | Per-module test suites (`testI10n`, `testJson`, `testDict`, `testHttp`, `testPreference`, `testField`). |
-| `test/Run-Tests.ps1` | Full-suite dev gate: COM-injects all src + test modules and requires every test to pass. |
+| `test/test*.bas` | Per-module test suites (`testI10n`, `testJson`, `testDict`, `testHttp`, `testPreference`, `testRefresh`, `testEndnoteScenario`, `testField`). |
+| `test/Verify-Release.ps1` | **Pre-release gate**: environment, feature matrix, dotm consistency, full-project VBA compile (src and artifact), all test suites. |
+| `test/VbaCompileGate.ps1` | Full-project `Debug > Compile Project` gate with a dialog watchdog and a negative control (`-Mode Src` / `-Mode Dotm`). |
+| `test/Test-DotmConsistency.ps1` | Committed `Banyan.dotm` vs `src/` + `Ribbon.xml` (modules, code, form designer data, customUI, callbacks). |
+| `test/Test-FeatureMatrix.ps1` | Ribbon control -> handler -> Public macro wiring and the feature coverage matrix. |
+| `test/Run-Tests.ps1` | Full-suite dev gate: COM-injects all src + discovered test modules and requires every test to pass. |
 | `test/Run-Flow.ps1` | Live end-to-end agent flow; needs a running backend (not part of the dev gate). |
+| `test/VbeDialogWatcher.ps1`, `test/VbeWindowHelpers.ps1` | Modal-dialog watchdog/Win32 helpers used by the compile gate. |
+| `test/BanyanSourceHelpers.ps1` | Shared Ribbon/module parsers used by the consistency and feature-matrix checks. |
 | `Import-BanyanDotm.ps1` | **Build script**: imports all VBA source into `Banyan.dotm` (release by default, `-DevMode` for a debug build). |
+| `VbaModuleManifest.ps1` | Single source of truth for the shipped module set (build + gates). |
 | `Verify-VbaImport.ps1` | Imports modules into a temporary Word document as a compile/import smoke test (src + all test modules). |
 | `GenerateSettingsForm.ps1` | Rebuilds the settings UserForm through the VBIDE designer. |
 | `Convert-FrmEncoding.ps1` | Converts UserForm text encoding for reliable VBE import. |
@@ -169,8 +176,42 @@ Other dev commands:
 .\test\Run-Tests.ps1
 ```
 
-  It COM-injects all `src` + `test` modules into a throwaway document, runs every `test*` module's `RunTests()`, and exits non-zero on any failure (the VBA equivalent of "lint + mocha" in a TS project). `testField` mutates the document, so it runs last. The gate imports `modTest.bas` with `DEV_MODE = True`, so dev-mode re-raises stay active and swallowed bugs fail loudly.
-- **Live flow runner:** `test\Run-Flow.ps1` drives `modAutomation` end to end (style -> item snapshot -> pending citation/bibliography -> refresh, with rich-text assertions and a second refresh for idempotency). It needs a running backend and is not part of the dev gate.
+  It COM-injects all `src` + `test` modules into a throwaway document, runs every test module's `RunTests()`, and exits non-zero on any failure (the VBA equivalent of "lint + mocha" in a TS project). Test suites are **discovered** from `test\test*.bas` (any file exposing `Public Function RunTests`), so a new suite cannot be added but silently never run; `testField` mutates the document, so it always runs last. The gate imports `modTest.bas` with `DEV_MODE = True`, so dev-mode re-raises stay active and swallowed bugs fail loudly.
+
+- **Pre-release gate:** run this before committing a rebuilt `Banyan.dotm` or tagging a release (it is also the command the parent repository's release docs reference):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File test/Verify-Release.ps1
+```
+
+  It runs these stages in order and exits non-zero if any of them fails:
+
+  1. **environment** - Microsoft Word is installed and Word's "Trust access to the VBA project object model" setting is enabled (`AccessVBOM=1`); the gate cannot drive the VBIDE without it.
+  2. **feature matrix** - every `Ribbon.xml` control is dispatched by `modRibbonCallbacks.OnAction` to an existing `Public` macro, and every user feature is mapped to automated test module(s) or a documented live check (table below). A feature with neither fails the gate.
+  3. **dotm consistency** - exports the committed `Banyan.dotm` and checks, against `VbaModuleManifest.ps1`, that the module set is exactly the shipped set with matching code, that the settings form's **designer data** matches `src/frmSettings.frm` (+ `.frx`), that the dotm's `customUI/customUI14.xml` control ids/callbacks equal `Ribbon.xml`, and that the dotm is a release build (`DEV_MODE = False`). Code comparison normalizes what the VBE changes on export (attribute headers, blank lines, alignment spaces), so formatting churn does not fail the gate while real code drift does.
+  4. **compile src** - imports the shipped module set (with `DEV_MODE = True`) into a throwaway document and forces the real VBE **Debug > Compile Project** command. This is the gate that catches the class of bug fixed here: VBA compiles on demand, so an undeclared or misspelled variable imports and saves cleanly and only fails when the affected module is first invoked. A watchdog process reads and dismisses the modal compile-error dialog (readable in English and Chinese Office), and a **negative control** injects a synthetic undeclared identifier to prove the gate actually detects compile errors instead of silently passing.
+  5. **compile dotm** - the same full-project compile against the committed `Banyan.dotm` copy, so the shipped artifact itself is proven to compile.
+  6. **VBA test suites** - every discovered unit suite via `test\Run-Tests.ps1`.
+
+  Each Word-touching stage runs as a child process with a hard timeout; a hung stage (modal dialog, COM deadlock) is killed, and only `WINWORD` processes started by the gate are force-killed. The command needs an interactive Windows desktop session (Word is started, briefly shown while the VBE UI is created, then hidden) and leaves no Word processes or temp files behind.
+
+- **Live checks** (deliberately not part of the gate: they need a prepared document and, unless noted, Zotero with the Banyan backend running). Run the command from a host that can call the add-in's VBA (e.g. the VBE Immediate window or an automation caller):
+
+| Feature | Automated tests | Documented live check |
+| --- | --- | --- |
+| In-text citation | `testField` | `test\Run-Flow.ps1` (automation flow inserts and refreshes a real citation) |
+| Footnote citation | `testField` | - (unit-tested; live check via the Insert/Edit Citation button on a footnote document) |
+| Endnote citation | `testField`, `testEndnoteScenario` | - (unit-tested; live check via the Insert/Edit Citation button on an endnote document) |
+| Bibliography | `testField`, `testRefresh`, `testEndnoteScenario` | `test\Run-Flow.ps1` |
+| Chapter break | `testEndnoteScenario`, `testField` | - (unit-tested through chapter-break field creation and chapter-scoped bibliography ranges) |
+| Refresh | `testRefresh`, `testHttp` | `test\Run-Flow.ps1` |
+| Convert Zotero fields | - | `Application.Run "modConvert.ConvertAction"` on a document with Zotero document preferences and Zotero citation fields: expect every Zotero field replaced by Banyan citation fields (needs the live backend). |
+| Finalize | - | `Application.Run "modFinalize.FinalizeAction"` on a **saved** document with Banyan citations: confirm the dialog, then expect a backup next to the document and all Banyan fields unlinked/removed. |
+| Preferences dialog | `testPreference` | `Application.Run "modBusinessLogic.SettingsAction"`: expect the Banyan Preferences form to open and OK to persist `BANYAN_PREF`. |
+| COM/agent automation API | - | `test\Run-Flow.ps1` |
+| Dev test button (debug builds) | `testI10n`, `testJson`, `testDict` | - |
+
+- **Live flow runner:** `test\Run-Flow.ps1` drives `modAutomation` end to end (style -> item snapshot -> pending citation/bibliography -> refresh, with rich-text assertions and a second refresh for idempotency). It needs a running backend and is not part of the pre-release gate.
 - **Bookmark names follow Word's rules** (start with a letter; letters, digits and underscores only;
   no spaces or punctuation; 40 characters max). Authoritative sources: the Office.js reference
   `Word.BookmarkCollection.add` (states the full rule set) and the Word VBA reference `Bookmarks.Add`

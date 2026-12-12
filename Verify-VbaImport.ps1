@@ -1,6 +1,7 @@
 $ErrorActionPreference = "Stop"
 $helperPath = Join-Path $PSScriptRoot "VbeEncodingHelpers.ps1"
 . $helperPath
+. (Join-Path $PSScriptRoot "VbaModuleManifest.ps1")
 
 $root = (Resolve-Path ".").Path
 $importRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("banyan-vbe-import-" + [System.Guid]::NewGuid().ToString("N"))
@@ -32,36 +33,15 @@ try {
     $doc = $word.Documents.Add()
     $vbProject = $doc.VBProject
 
-    $files = @(
-        "src\Dictionary.cls",
-        "src\JsonConverter.bas",
-        "src\modJson.bas",
-        "src\modDict.bas",
-        "src\modI10n.bas",
-        "src\modDiagnostics.bas",
-        "src\modShell.bas",
-        "src\modHttp.bas",
-        "src\modProgress.bas",
-        "src\modField.bas",
-        "src\modChapterBreak.bas",
-        "src\modPreference.bas",
-        "src\modCitation.bas",
-        "src\modBibliography.bas",
-        "src\modRefresh.bas",
-        "src\modConvert.bas",
-        "src\modFinalize.bas",
-        "src\frmSettings.frm",
-        "src\modBusinessLogic.bas",
-        "src\modAutomation.bas",
-        "src\modRibbonCallbacks.bas",
-        "src\modTest.bas",
-        "test\testI10n.bas",
-        "test\testJson.bas",
-        "test\testDict.bas",
-        "test\testHttp.bas",
-        "test\testPreference.bas",
-        "test\testField.bas"
-    )
+    # Shipped modules plus every discovered dev test suite.
+    $files = @($BanyanDotmModuleFiles)
+    $files += @(Get-ChildItem -LiteralPath (Join-Path $root "test") -Filter "test*.bas" -File |
+            Where-Object {
+                $text = Get-Content -LiteralPath $_.FullName -Raw -Encoding UTF8
+                $text -match '(?m)^\s*Public\s+Function\s+RunTests\s*\('
+            } |
+            Sort-Object Name |
+            ForEach-Object { "test\" + $_.Name })
 
     foreach ($relPath in $files) {
         Write-Host "Importing $relPath"

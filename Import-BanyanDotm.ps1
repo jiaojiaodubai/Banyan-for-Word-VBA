@@ -60,6 +60,9 @@ param(
 $ErrorActionPreference = "Stop"
 $helperPath = Join-Path $PSScriptRoot "VbeEncodingHelpers.ps1"
 . $helperPath
+# Shared module manifest: the release gate checks the committed dotm against
+# this same list, so the build and the gate cannot drift apart.
+. (Join-Path $PSScriptRoot "VbaModuleManifest.ps1")
 
 if ($PSScriptRoot) {
     $projectRoot = $PSScriptRoot
@@ -74,33 +77,7 @@ $doc = $null
 $openedByScript = $false
 $previousDisplayAlerts = $null
 
-$moduleFiles = @(
-    "src\Dictionary.cls",
-    "src\JsonConverter.bas",
-    "src\modJson.bas",
-    "src\modDict.bas",
-    "src\modI10n.bas",
-    "src\modDiagnostics.bas",
-    "src\modShell.bas",
-    "src\modHttp.bas",
-    "src\modProgress.bas",
-    "src\modField.bas",
-    "src\modChapterBreak.bas",
-    "src\modPreference.bas",
-    "src\modCitation.bas",
-    "src\modBibliography.bas",
-    "src\modRefresh.bas",
-    "src\modConvert.bas",
-    "src\modFinalize.bas",
-    "src\frmSettings.frm",
-    "src\modBusinessLogic.bas",
-    "src\modAutomation.bas",
-    "src\modRibbonCallbacks.bas",
-    "src\modTest.bas",
-    "test\testI10n.bas",
-    "test\testJson.bas",
-    "test\testDict.bas"
-)
+$moduleFiles = @($BanyanDotmModuleFiles)
 
 $removedModuleNames = @(
     "modRichText",
